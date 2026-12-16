@@ -81,6 +81,7 @@ func buildPickerEntries(dests []Destination) []pickerEntry {
 					SubmitSelector:               d.SubmitSelector,
 					TOTPSubmitSelector:           d.TOTPSubmitSelector,
 					DoneSelector:                 d.DoneSelector,
+					AuthStages:                   d.AuthStages,
 					IgnoreCertErrors:             d.IgnoreCertErrors,
 					Kiosk:                        d.Kiosk,
 					KioskCloseButton:             d.KioskCloseButton,
@@ -172,7 +173,7 @@ func singleSelectableEntry(entries []pickerEntry) (pickerEntry, bool) {
 // applyDestination merges a chosen DestinationURL and its parent Destination
 // into the root Config. Precedence (highest wins):
 //
-//	URL-level field > category-level field > existing root Config field.
+//	--set argument > URL-level field > category-level field > existing root Config field.
 func applyDestination(cfg *Config, parent *Destination, chosen DestinationURL) {
 	applyNonEmpty := func(dst *string, catVal, urlVal string) {
 		if catVal != "" {
@@ -219,6 +220,14 @@ func applyDestination(cfg *Config, parent *Destination, chosen DestinationURL) {
 		applyNonEmpty(&cfg.SubmitSelector, parent.SubmitSelector, chosen.SubmitSelector)
 		applyNonEmpty(&cfg.TOTPSubmitSelector, parent.TOTPSubmitSelector, chosen.TOTPSubmitSelector)
 		applyNonEmpty(&cfg.DoneSelector, parent.DoneSelector, chosen.DoneSelector)
+		// Stage lists are replaced as a whole. An explicit empty list switches
+		// back to the fixed username/password/TOTP sequence.
+		if parent.AuthStages != nil {
+			cfg.AuthStages = parent.AuthStages
+		}
+		if chosen.AuthStages != nil {
+			cfg.AuthStages = chosen.AuthStages
+		}
 		applyNonEmptyInt(&cfg.WaitAfterSubmitMs, parent.WaitAfterSubmitMs, chosen.WaitAfterSubmitMs)
 		applyBoolPtr(&cfg.IgnoreCertErrors, parent.IgnoreCertErrors, chosen.IgnoreCertErrors)
 		applyBoolPtr(&cfg.Kiosk, parent.Kiosk, chosen.Kiosk)
@@ -249,5 +258,9 @@ func applyDestination(cfg *Config, parent *Destination, chosen DestinationURL) {
 	}
 	if chosen.NavigateURL != "" {
 		cfg.NavigateURL = chosen.NavigateURL
+	}
+	for _, override := range cfg.overrides {
+		// Already checked when the command line was parsed.
+		_ = override.apply(cfg)
 	}
 }

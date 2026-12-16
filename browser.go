@@ -6,9 +6,12 @@ import (
 	"log/slog"
 	"os"
 	"runtime"
+	"strconv"
 	"strings"
 
 	cdpbrowser "github.com/chromedp/cdproto/browser"
+	"github.com/chromedp/cdproto/cdp"
+	"github.com/chromedp/cdproto/emulation"
 	"github.com/chromedp/chromedp"
 )
 
@@ -91,13 +94,15 @@ func findBrowser(cfg *Config, logger *slog.Logger) (string, error) {
 	return "", fmt.Errorf("no supported browser found; install Chrome or Edge, or set --browser-path")
 }
 
-func buildDisableFeatures(settings string) string {
-	base := "site-per-process,Translate,BlinkGenPropertyTrees"
-	settings = strings.TrimSpace(settings)
-	if settings == "" {
-		return base
+func buildDisableFeatures(settings string, disableTranslate bool) string {
+	features := []string{"BlinkGenPropertyTrees"}
+	if disableTranslate {
+		features = append(features, "Translate")
 	}
-	return base + "," + settings
+	if settings = strings.TrimSpace(settings); settings != "" {
+		features = append(features, settings)
+	}
+	return strings.Join(features, ",")
 }
 
 func isEdgeExecutable(path string) bool {
@@ -131,7 +136,7 @@ func launchBrowser(parentCtx context.Context, cfg *Config, browserPath string, l
 		chromedp.Flag("disable-dev-shm-usage", true),
 		chromedp.Flag("disable-extensions", true),
 		chromedp.Flag("disable-dev-tools", cfg.DisableDevTools),
-		chromedp.Flag("disable-features", buildDisableFeatures(cfg.DisableFeatures)),
+		chromedp.Flag("disable-features", buildDisableFeatures(cfg.DisableFeatures, cfg.DisableTranslate)),
 		chromedp.Flag("disable-hang-monitor", true),
 		chromedp.Flag("disable-ipc-flooding-protection", true),
 		chromedp.Flag("disable-popup-blocking", true),
@@ -141,6 +146,10 @@ func launchBrowser(parentCtx context.Context, cfg *Config, browserPath string, l
 		chromedp.Flag("force-color-profile", "srgb"),
 		chromedp.Flag("disable-context-menu", cfg.DisableContextMenu),
 		chromedp.Flag("kiosk-printing", cfg.KioskPrinting),
+		chromedp.Flag("disable-pinch", cfg.DisablePinch),
+		chromedp.Flag("disable-touch-adjustment", cfg.DisableTouchAdjustment),
+		chromedp.Flag("overscroll-history-navigation", strconv.Itoa(cfg.OverscrollHistoryNavigation)),
+		chromedp.Flag("pull-to-refresh", strconv.Itoa(cfg.PullToRefresh)),
 		chromedp.Flag("metrics-recording-only", true),
 		chromedp.Flag("safebrowsing-disable-auto-update", true),
 		chromedp.Flag("password-store", "basic"),
@@ -171,9 +180,11 @@ func launchBrowser(parentCtx context.Context, cfg *Config, browserPath string, l
 
 	allocOpts = append(allocOpts,
 		chromedp.ExecPath(browserPath),
-		chromedp.UserAgent(cfg.UserAgent),
 		chromedp.Flag("ignore-certificate-errors", cfg.IgnoreCertErrors),
 	)
+	if cfg.UserAgent != "" {
+		allocOpts = append(allocOpts, chromedp.UserAgent(cfg.UserAgent))
+	}
 	if cfg.Headless {
 		allocOpts = append(allocOpts, chromedp.WindowSize(cfg.ViewportWidth, cfg.ViewportHeight))
 	} else if cfg.Kiosk {
@@ -201,15 +212,20 @@ func launchBrowser(parentCtx context.Context, cfg *Config, browserPath string, l
 	// EmulateViewport is a headless-only override — in non-headless mode the
 	// window size is already set via WindowSize above, and EmulateViewport
 	// would cause content to appear cut off.
-	var initAction chromedp.Action
+	var initAction chromedp.Action[chromedp.Void]
 	if cfg.Headless {
 		initAction = chromedp.EmulateViewport(int64(cfg.ViewportWidth), int64(cfg.ViewportHeight))
 	} else {
 		initAction = chromedp.Navigate("about:blank")
 	}
-	if err := chromedp.Run(cdpCtx, initAction); err != nil {
+	if err := chromedp.Do(cdpCtx, initAction); err != nil {
 		combinedCancel()
 		return nil, nil, fmt.Errorf("browser initialisation failed: %w", err)
+	}
+	if cfg.Headless && cfg.UserAgent == "" {
+		if err := hideHeadlessUserAgent(cdpCtx); err != nil {
+			logger.Warn("failed to adjust the user agent", slog.Any("error", err))
+		}
 	}
 	if (cfg.StartMaximized || !cfg.AppMode) && !cfg.Headless && !cfg.Kiosk {
 		if err := maximizeBrowserWindow(cdpCtx, logger); err != nil {
@@ -227,20 +243,30 @@ func launchBrowser(parentCtx context.Context, cfg *Config, browserPath string, l
 	return cdpCtx, combinedCancel, nil
 }
 
-func maximizeBrowserWindow(ctx context.Context, logger *slog.Logger) error {
-	var windowID cdpbrowser.WindowID
-	if err := chromedp.Run(ctx, chromedp.ActionFunc(func(ctx context.Context) error {
-		id, _, err := cdpbrowser.GetWindowForTarget().Do(ctx)
-		if err != nil {
-			return err
-		}
-		windowID = id
-		return cdpbrowser.SetWindowBounds(windowID, &cdpbrowser.Bounds{
-			WindowState: cdpbrowser.WindowStateMaximized,
-		}).Do(ctx)
-	})); err != nil {
+// hideHeadlessUserAgent makes a headless browser report the same user agent as
+// a visible one. Many login pages reject "HeadlessChrome".
+func hideHeadlessUserAgent(ctx context.Context) error {
+	version, err := chromedp.CallBrowser(ctx, cdpbrowser.GetVersion, cdp.Empty{})
+	if err != nil {
 		return err
 	}
-	logger.Info("browser window maximized", slog.Int("windowId", int(windowID)))
+	_, err = chromedp.Call(ctx, emulation.SetUserAgentOverride, emulation.SetUserAgentOverrideParams{
+		UserAgent: strings.ReplaceAll(version.UserAgent, "HeadlessChrome", "Chrome"),
+	})
+	return err
+}
+
+func maximizeBrowserWindow(ctx context.Context, logger *slog.Logger) error {
+	window, err := chromedp.Call(ctx, cdpbrowser.GetWindowForTarget, cdpbrowser.GetWindowForTargetParams{})
+	if err != nil {
+		return err
+	}
+	if _, err := chromedp.Call(ctx, cdpbrowser.SetWindowBounds, cdpbrowser.SetWindowBoundsParams{
+		WindowID: window.WindowID,
+		Bounds:   &cdpbrowser.Bounds{WindowState: cdpbrowser.WindowStateMaximized},
+	}); err != nil {
+		return err
+	}
+	logger.Info("browser window maximized", slog.Int("windowId", int(window.WindowID)))
 	return nil
 }

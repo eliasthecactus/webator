@@ -1,0 +1,29 @@
+{
+  "auth_start_url": "https://horizon.example.com/portal/webclient/index.html",
+  "username_value": "alice",
+  "password_value": "AD-password",
+  "totp_secret": "JBSWY3DPEHPK3PXP",
+  "timeout": 120,
+  "auth_stages": [
+    {
+      "name": "RADIUS code",
+      "fields": [
+        { "selector": "#username", "value": "{{username}}" },
+        { "selector": "#passcode", "value": "{{totp}}" }
+      ],
+      "submit_selector": "#loginButton"
+    },
+    {
+      "name": "AD login",
+      "fields": [
+        { "selector": "#username", "value": "{{username}}" },
+        { "selector": "#password", "value": "{{password}}" }
+      ],
+      "submit_selector": "#loginButton"
+    },
+    {
+      "name": "Open desktop",
+      "submit_selector": "//*[normalize-space(text())='My Desktop']"
+    }
+  ]
+}

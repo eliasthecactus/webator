@@ -15,7 +15,7 @@ TOTP/MFA challenges, and post-login navigation.
 
 ## Download
 
-Pre-built binaries are available on the [Releases](../../releases) page for every tagged version.
+Pre-built binaries are available on the [Releases](../../releases) page. Linux (ARM64) is included from version 1.6.0 on.
 
 | Platform | File |
 |----------|------|
@@ -42,7 +42,7 @@ go mod tidy
 go build -o webator .
 ```
 
-Requires Go 1.21+.
+Requires Go 1.26 or newer.
 
 ---
 ## VirusTotal uploads
@@ -142,13 +142,50 @@ Logs are printed to stdout in human-readable format. The browser window follows 
 
 ## Using a Config File
 
-All flags can be set in a JSON config file. CLI flags always override the file.
+All flags can be set in a JSON config file. CLI flags override the file, except for settings
+of a [destination](#field-precedence).
 
 ```bash
 ./webator --config ./my-login.json
+./webator --config ./my-login.json --check-config   # only check it, without a browser
+generate-config | ./webator --config -              # read it from standard input
 ```
 
 A blank template is included at [`config.json`](./config.json). Config keys use **snake_case**.
+Unknown keys are rejected. For notes, use keys that are named `comment` or start with
+`comment_` (the config editor removes them when it saves).
+
+### Keeping secrets out of files and arguments
+
+Arguments are visible to other users in the process list. Use environment variables or
+standard input instead:
+
+```bash
+WEBATOR_USERNAME=alice WEBATOR_PASSWORD=... WEBATOR_TOTP_SECRET=... ./webator --config ./my-login.json
+get-password | ./webator --config ./my-login.json --password-stdin
+```
+
+They replace the values at the top level of the config file. A flag such as `--username-value`
+wins over its environment variable.
+
+### Changing any setting with `--set`
+
+`--set key=value` sets any config key, including those without their own flag, and wins over
+everything else, including destinations. It can be repeated. Lists and objects are written as JSON.
+
+```bash
+./webator --config multi-config.json --set username_value=alice --set timeout=90
+```
+
+### Config editor
+
+```bash
+./webator --edit-config ./my-login.json
+```
+
+- Only settings you change are written to the file. The arrow next to a field restores the default.
+- **Test** next to a selector opens the login page in a separate browser window and tells you whether the selector matches. For a field on a later page, log in by hand in that window and test again.
+- **Launch** starts webator with the current state, without saving it. A hidden copy next to the config file allows you to continue after a crash. It is deleted when you save or close the editor.
 
 The embedded webview title can be configured with `webview_title` in JSON. If omitted, webview mode will derive a title from `navigate_url` first, then `auth_start_url`.
 
@@ -308,7 +345,7 @@ See [`multi-config.json`](./multi-config.json) for a full annotated example cove
 Fields are merged in the following order — the highest level that provides a non-empty value wins:
 
 ```
-CLI flag  >  URL-level  >  Category-level  >  Root Config
+--set  >  URL-level  >  Category-level  >  CLI flag  >  Environment variable  >  Root Config
 ```
 
 | Field | Root config | Category (`destinations[]`) | URL (`destinations[].urls[]`) |
@@ -323,6 +360,7 @@ CLI flag  >  URL-level  >  Category-level  >  Root Config
 | `totp_secret`         | ✓ | ✓ | ✓ |
 | `totp_selector`       | ✓ | ✓ | ✓ |
 | `totp_step`           | ✓ | ✓ | ✓ |
+| `auth_stages`         | ✓ | ✓ | ✓ |
 | `wait_after_submit_ms`| ✓ | ✓ | ✓ |
 | `ignore_cert_errors`  | ✓ | ✓ | ✓ |
 | `kiosk`               | ✓ | ✓ | ✓ |
@@ -334,7 +372,7 @@ CLI flag  >  URL-level  >  Category-level  >  Root Config
 | `auth_done_url`       | ✓ | — | ✓ |
 | `navigate_url`        | ✓ | — | ✓ |
 
-> **CLI flags** (e.g. `--username-value`) override everything, including per-destination values. Use them to inject secrets at runtime without storing them in the config file.
+> **CLI flags** such as `--username-value` replace the root config, so a value at category or URL level still wins. Use `--set username_value=...` to override that as well.
 > For boolean fields such as `ignore_cert_errors`, `kiosk`, `kiosk_close_button`, `start_maximized`, and `app_mode`, an explicit `false` at category or URL level overrides a root or category `true`.
 
 ### Tagging and filtering
@@ -360,12 +398,10 @@ A category tag matches **all** of its child URLs. A URL tag matches only that on
 ### Injecting credentials at runtime
 
 ```bash
-./webator --config multi-config.json \
-  --username-value "alice" \
-  --password-value "s3cret"
+WEBATOR_USERNAME=alice WEBATOR_PASSWORD=... ./webator --config multi-config.json
 ```
 
-Root-level `username_value` / `password_value` apply globally to every destination that does not override them at category or URL level.
+They apply to every destination that does not set its own values at category or URL level.
 
 ---
 
@@ -382,11 +418,103 @@ Most MFA flows (Microsoft, Okta) use step 2. Some older portals present all fiel
 
 ---
 
+## Login Stages
+
+The username, password, and TOTP settings above cover logins in that order. For any other
+order, describe the login page by page with `auth_stages`. Stages are configured in the JSON
+file or in the **Login Stages** tab of `--edit-config`.
+
+Example: VMware/Omnissa Horizon HTML Access with RADIUS first, then Active Directory, where
+the username has to be entered twice:
+
+```json
+{
+  "auth_start_url": "https://horizon.example.com/portal/webclient/index.html",
+  "username_value": "alice",
+  "password_value": "AD-password",
+  "totp_secret": "JBSWY3DPEHPK3PXP",
+  "timeout": 120,
+  "auth_stages": [
+    {
+      "name": "RADIUS code",
+      "fields": [
+        { "selector": "#username", "value": "{{username}}" },
+        { "selector": "#passcode", "value": "{{totp}}" }
+      ],
+      "submit_selector": "#loginButton"
+    },
+    {
+      "name": "AD login",
+      "fields": [
+        { "selector": "#username", "value": "{{username}}" },
+        { "selector": "#password", "value": "{{password}}" }
+      ],
+      "submit_selector": "#loginButton"
+    },
+    {
+      "name": "Open desktop",
+      "submit_selector": "//*[normalize-space(text())='My Desktop']"
+    }
+  ]
+}
+```
+
+The same file is included as [`horizon-config.json`](./horizon-config.json). Its selectors are
+placeholders and not tested against a real Horizon server: look up the real ones in the
+browser's developer tools, because they can differ between versions.
+
+### Stage settings
+
+| Setting | Description |
+|---------|-------------|
+| `name` | Shown in the status line, logs, and errors |
+| `fields` | Inputs to fill, in order. Each has a `selector` and a `value`. For a drop-down (`<select>`), the value is the text or value of the entry |
+| `submit_selector` | Button to click afterwards. Webator waits until it is enabled. A stage without `fields` only clicks; leave it out for pages that submit by themselves |
+| `wait_for` | Extra element that must be visible before the stage starts |
+| `optional` | Skip the stage when a later one appears first, or when it does not show up within its timeout (10 seconds unless `timeout_ms` is set). Useful for disclaimers or a remembered MFA device |
+| `manual` | Webator fills the fields that have a value, puts the cursor into the first one without, and waits for you to submit the page |
+| `timeout_ms` | How long to wait for the stage, or how much time you have for a `manual` one. Default: `timeout` |
+| `wait_after_submit_ms` | Extra pause after the click. Default: the global `wait_after_submit_ms` |
+
+A `value` is plain text that may contain `{{username}}`, `{{password}}`, and `{{totp}}`, for
+example `CORP\\{{username}}`. They insert `username_value`, `password_value`, and a fresh code
+from `totp_secret`, so CLI flags and per-destination credentials keep working. A one-time code
+is never submitted twice: if it was already used, webator waits for the next one.
+
+### Typing the code yourself
+
+To keep the second factor off the machine, or to use a push or hardware token, make that stage
+manual and leave out `totp_secret`:
+
+```json
+{
+  "name": "RADIUS code",
+  "manual": true,
+  "fields": [
+    { "selector": "#username", "value": "{{username}}" },
+    { "selector": "#passcode" }
+  ]
+}
+```
+
+### Good to know
+
+- `timeout` limits one login attempt, including all stages and the time you need for manual ones.
+- When `auth_stages` is set, the `*_selector` settings for username, password, TOTP, and submit, as well as `totp_step`, are ignored.
+- If two consecutive pages use the same selectors, webator waits until the first form is gone or has been cleared. If a rejected code shows the same form again, it cannot tell the pages apart. Set `wait_for` to something only the second page has, so that the password is not typed into the code form.
+- Destinations and URLs can have their own `auth_stages`, which replace the inherited list as a whole. An empty list (`[]`) switches back to the simple login.
+- Stages are not available in `--webview` mode. Manual stages need a visible browser.
+
+---
+
 ## All CLI Flags
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `--config` | *(none)* | Path to JSON config file |
+| `--config` | *(none)* | Path to JSON config file, or `-` for standard input |
+| `--check-config` | `false` | Check the configuration, including every destination, and exit. The exit code is 1 when something is wrong |
+| `--set` | *(none)* | Set any config key, for example `--set timeout=90`. Can be repeated, wins over everything else |
+| `--version` | `false` | Print the version and exit |
 | `--edit-config` | *(none)* | Open the GUI config editor for the given JSON file and exit |
 | `--debug` | `false` | Write logs to stdout in human-readable format instead of JSON log file |
 | `--auth-start-url` | **required** | URL where the login flow begins |
@@ -395,7 +523,8 @@ Most MFA flows (Microsoft, Okta) use step 2. Some older portals present all fiel
 | `--username-selector` | *(none)* | CSS or XPath selector for the username input |
 | `--username-value` | *(none)* | Username / email to type |
 | `--password-selector` | *(none)* | CSS or XPath selector for the password input |
-| `--password-value` | *(none)* | Password to type |
+| `--password-value` | *(none)* | Password to type. Visible in the process list, prefer `WEBATOR_PASSWORD` |
+| `--password-stdin` | `false` | Read the password from the first line of standard input |
 | `--totp-secret` | *(none)* | Base32-encoded TOTP secret (RFC 6238) |
 | `--totp-selector` | *(none)* | CSS or XPath selector for the TOTP input |
 | `--totp-submit-selector` | *(none)* | CSS or XPath selector for the TOTP submit button in `totp_step=2`; falls back to `--submit-selector` |
@@ -406,7 +535,7 @@ Most MFA flows (Microsoft, Okta) use step 2. Some older portals present all fiel
 | `--headless` | `false` | Run browser without a visible window |
 | `--viewport-width` | `1920` | Viewport width in pixels |
 | `--viewport-height` | `1080` | Viewport height in pixels |
-| `--user-agent` | Chrome 124 UA | Browser User-Agent string |
+| `--user-agent` | the browser's own | Browser User-Agent string |
 | `--kiosk` | `false` | Run the browser in kiosk/fullscreen mode |
 | `--close-button` | auto | Show an injected Close button in kiosk, app, or normal browser mode; enabled by default only in kiosk mode |
 | `--close-button-label` | `Close` | Text label for the injected Close button |
@@ -426,8 +555,8 @@ Most MFA flows (Microsoft, Okta) use step 2. Some older portals present all fiel
 | `--disable-features` | `DevTools` | Additional browser features to disable |
 | `--kiosk-printing` | `true` | Enable kiosk-friendly printing behavior |
 | `--disable-pinch` | `true` | Disable pinch/zoom gestures |
-| `--overscroll-history-navigation` | `0` | Overscroll history navigation setting |
-| `--pull-to-refresh` | `0` | Pull-to-refresh setting |
+| `--overscroll-history-navigation` | `0` | Swipe to go back or forward: `0` = off, `1` = on, `2` = touchscreen only |
+| `--pull-to-refresh` | `0` | Pull to refresh: `0` = off, `1` = on, `2` = touchscreen only |
 | `--disable-touch-adjustment` | `true` | Disable touch adjustment UI |
 | `--disable-translate` | `true` | Disable browser translation prompts |
 | `--edge-kiosk-type` | `fullscreen` | Edge kiosk type when using `--kiosk` |
@@ -435,8 +564,8 @@ Most MFA flows (Microsoft, Okta) use step 2. Some older portals present all fiel
 | `--no-default-browser-check` | `true` | Disable default browser check |
 | `--proxy` | *(none)* | Proxy URL (e.g. `http://proxy.corp:8080`) |
 | `--ignore-cert-errors` | `false` | Ignore TLS/SSL certificate errors |
-| `--timeout` | `60` | Timeout in seconds for the login flow |
-| `--retry-count` | `3` | Number of retry attempts after failure |
+| `--timeout` | `60` | Timeout in seconds for one login attempt, `0` for no limit |
+| `--retry-count` | `3` | Number of retry attempts after failure. A login that timed out after the password was submitted is not repeated, so that accounts are not locked |
 | `--retry-delay-ms` | `1500` | Delay between retries in milliseconds |
 | `--log-level` | `info` | Log level: `debug`, `info`, `warn`, `error` |
 | `--log-file` | `$TMPDIR/browser-automation.log` | Path to the JSON log file |
@@ -448,9 +577,8 @@ Most MFA flows (Microsoft, Okta) use step 2. Some older portals present all fiel
 
 | Prefix | Interpreted as |
 |--------|---------------|
-| `//` or `.//` | XPath |
-| `#id` | CSS id selector |
-| Anything else | CSS selector |
+| `/`, `./`, `.//` or `(` | XPath, for example `//button`, `/html/body/form` or `(//button)[2]` |
+| Anything else | CSS selector, for example `#id` |
 
 ### Per-step timeout overrides (config file only)
 
@@ -477,14 +605,13 @@ No output is printed to the console during normal operation.
 
 ## Releases
 
-Releases are built automatically by GitHub Actions on every `v*` tag push and published to the [Releases](../../releases) page with binaries for all supported platforms.
+A push to `main` runs the tests on Linux, macOS, and Windows. If they pass, the version in
+[`FyneApp.toml`](./FyneApp.toml) is built for all platforms and published on the
+[Releases](../../releases) page. A version that already exists is never overwritten: to publish
+a new one, increase `Version` in `FyneApp.toml`.
 
-To cut a new release:
-
-```bash
-git tag v1.0.0
-git push origin v1.0.0
-```
+Dependabot opens weekly pull requests with new package versions. The tests run on them as well,
+and merging them is a manual step.
 
 ---
 

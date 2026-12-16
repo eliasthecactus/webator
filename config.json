@@ -12,6 +12,7 @@
   "totp_step": 2,
   "submit_selector": "",
   "done_selector": "",
+  "auth_stages": [],
   "headless": false,
   "timeout": 60,
   "retry_count": 3,

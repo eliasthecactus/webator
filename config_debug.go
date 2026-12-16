@@ -20,15 +20,18 @@ func redactedConfigJSON(cfg *Config) (string, error) {
 	redacted := *cfg
 	redacted.PasswordValue = redactIfSet(redacted.PasswordValue)
 	redacted.TOTPSecret = redactIfSet(redacted.TOTPSecret)
+	redacted.AuthStages = redactStages(redacted.AuthStages)
 
 	redacted.Destinations = append([]Destination(nil), cfg.Destinations...)
 	for i := range redacted.Destinations {
 		redacted.Destinations[i].PasswordValue = redactIfSet(redacted.Destinations[i].PasswordValue)
 		redacted.Destinations[i].TOTPSecret = redactIfSet(redacted.Destinations[i].TOTPSecret)
+		redacted.Destinations[i].AuthStages = redactStages(redacted.Destinations[i].AuthStages)
 		redacted.Destinations[i].URLs = append([]DestinationURL(nil), cfg.Destinations[i].URLs...)
 		for j := range redacted.Destinations[i].URLs {
 			redacted.Destinations[i].URLs[j].PasswordValue = redactIfSet(redacted.Destinations[i].URLs[j].PasswordValue)
 			redacted.Destinations[i].URLs[j].TOTPSecret = redactIfSet(redacted.Destinations[i].URLs[j].TOTPSecret)
+			redacted.Destinations[i].URLs[j].AuthStages = redactStages(redacted.Destinations[i].URLs[j].AuthStages)
 		}
 	}
 

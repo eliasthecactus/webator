@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -13,6 +12,20 @@ import (
 	"github.com/pquerna/otp/totp"
 	"github.com/webview/webview"
 )
+
+// webviewFindJS finds an element by CSS or XPath, see isXPath.
+const webviewFindJS = `function find(sel){
+		if(!sel) return null;
+		try {
+			if(/^(\/|\.\/|\()/.test(sel)) {
+				var result = document.evaluate(sel, document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null);
+				return result ? result.singleNodeValue : null;
+			}
+			return document.querySelector(sel);
+		} catch(e) {
+			return null;
+		}
+	}`
 
 type webviewMessage struct {
 	Req   int       `json:"req"`
@@ -111,18 +124,7 @@ func (c *webviewController) evalJS(w webview.WebView, js string) error {
 
 func (c *webviewController) fillField(w webview.WebView, selector, value string) error {
 	js := fmt.Sprintf(`(function(){
-	function find(sel){
-		if(!sel) return null;
-		try {
-			if(sel.indexOf('//') === 0 || sel.indexOf('(/') === 0 || sel.indexOf('.//') === 0) {
-				var result = document.evaluate(sel, document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null);
-				return result ? result.singleNodeValue : null;
-			}
-			return document.querySelector(sel);
-		} catch(e) {
-			return null;
-		}
-	}
+	%s
 	var el = find(%s);
 	if(!el) return;
 	try { el.focus(); } catch(e) {}
@@ -131,24 +133,13 @@ func (c *webviewController) fillField(w webview.WebView, selector, value string)
 		el.dispatchEvent(new Event('input', { bubbles: true }));
 		el.dispatchEvent(new Event('change', { bubbles: true }));
 	} catch(e) {}
-})();`, strconv.Quote(selector), strconv.Quote(value))
+})();`, webviewFindJS, jsString(selector), jsString(value))
 	return c.evalJS(w, js)
 }
 
 func (c *webviewController) clickElement(w webview.WebView, selector string) error {
 	js := fmt.Sprintf(`(function(){
-	function find(sel){
-		if(!sel) return null;
-		try {
-			if(sel.indexOf('//') === 0 || sel.indexOf('(/') === 0 || sel.indexOf('.//') === 0) {
-				var result = document.evaluate(sel, document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null);
-				return result ? result.singleNodeValue : null;
-			}
-			return document.querySelector(sel);
-		} catch(e) {
-			return null;
-		}
-	}
+	%s
 	var el = find(%s);
 	if(!el) return;
 	try { el.click(); return; } catch(e) {}
@@ -157,29 +148,18 @@ func (c *webviewController) clickElement(w webview.WebView, selector string) err
 		event.initEvent('click', true, true);
 		el.dispatchEvent(event);
 	} catch(e) {}
-})();`, strconv.Quote(selector))
+})();`, webviewFindJS, jsString(selector))
 	return c.evalJS(w, js)
 }
 
 func (c *webviewController) navigateTo(w webview.WebView, url string) error {
-	js := fmt.Sprintf(`window.location.href = %s;`, strconv.Quote(url))
+	js := fmt.Sprintf(`window.location.href = %s;`, jsString(url))
 	return c.evalJS(w, js)
 }
 
 func buildPageInfoJS(req int, cfg *Config) string {
 	return fmt.Sprintf(`(function(){
-	function find(sel){
-		if(!sel) return null;
-		try {
-			if(sel.indexOf('//') === 0 || sel.indexOf('(/') === 0 || sel.indexOf('.//') === 0) {
-				var result = document.evaluate(sel, document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null);
-				return result ? result.singleNodeValue : null;
-			}
-			return document.querySelector(sel);
-		} catch(e) {
-			return null;
-		}
-	}
+	%s
 	var info = {
 		url: window.location.href,
 		usernamePresent: find(%s) !== null,
@@ -196,7 +176,7 @@ func buildPageInfoJS(req int, cfg *Config) string {
 			window.external.invoke(JSON.stringify({type:'pageInfo', req:%d, info:info, error:e.toString()}));
 		}
 	}
-})();`, strconv.Quote(cfg.UsernameSelector), strconv.Quote(cfg.PasswordSelector), strconv.Quote(cfg.SubmitSelector), strconv.Quote(cfg.TOTPSelector), strconv.Quote(cfg.DoneSelector), req, req)
+})();`, webviewFindJS, jsString(cfg.UsernameSelector), jsString(cfg.PasswordSelector), jsString(cfg.SubmitSelector), jsString(cfg.TOTPSelector), jsString(cfg.DoneSelector), req, req)
 }
 
 func runWebviewAuth(ctx context.Context, cfg *Config, logger *slog.Logger, statusFn func(string), w webview.WebView, controller *webviewController) error {
@@ -265,7 +245,8 @@ func runWebviewAuth(ctx context.Context, cfg *Config, logger *slog.Logger, statu
 				}
 			}
 
-			if cfg.SubmitSelector != "" && cfg.PasswordSelector != "" && !intermediateClicked && !info.PasswordPresent && info.SubmitPresent {
+			// Only before the password: the page after it may have the same button.
+			if cfg.SubmitSelector != "" && cfg.PasswordSelector != "" && !intermediateClicked && !passwordFilled && !info.PasswordPresent && info.SubmitPresent {
 				logger.Info("clicking intermediate submit")
 				if err := controller.clickElement(w, cfg.SubmitSelector); err != nil {
 					logger.Warn("failed to click intermediate submit", slog.Any("error", err))
@@ -322,8 +303,12 @@ func runWebviewAuth(ctx context.Context, cfg *Config, logger *slog.Logger, statu
 					logger.Warn("failed to fill TOTP", slog.Any("error", err))
 				} else {
 					totpStep2Filled = true
-					if cfg.SubmitSelector != "" {
-						if err := controller.clickElement(w, cfg.SubmitSelector); err != nil {
+					submit := cfg.TOTPSubmitSelector
+					if submit == "" {
+						submit = cfg.SubmitSelector
+					}
+					if submit != "" {
+						if err := controller.clickElement(w, submit); err != nil {
 							logger.Warn("failed to click submit after TOTP", slog.Any("error", err))
 						}
 					}
