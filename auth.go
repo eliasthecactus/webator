@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"github.com/chromedp/chromedp"
-	"github.com/pquerna/otp/totp"
 )
 
 // operationMode describes how the tool should behave after submitting
@@ -39,10 +38,17 @@ func determineMode(cfg *Config) operationMode {
 	return modeManual
 }
 
-// runAuth executes the authentication flow with retry logic.
+// runAuth executes the authentication flow with retry logic. cfg.Timeout limits
+// each attempt. An attempt that timed out after the password was submitted is
+// not repeated, because a wrong password would otherwise lock the account.
 func runAuth(ctx context.Context, cfg *Config, logger *slog.Logger, statusFn func(string)) error {
 	mode := determineMode(cfg)
 	logger.Info("operation mode determined", slog.String("mode", mode.String()))
+
+	if err := validateStageCredentials(cfg); err != nil {
+		return err
+	}
+	run := &loginRun{cfg: cfg, logger: logger, statusFn: statusFn}
 
 	maxAttempts := cfg.RetryCount + 1
 	var lastErr error
@@ -59,14 +65,28 @@ func runAuth(ctx context.Context, cfg *Config, logger *slog.Logger, statusFn fun
 				return fmt.Errorf("context cancelled during retry delay: %w", ctx.Err())
 			case <-time.After(time.Duration(cfg.RetryDelayMs) * time.Millisecond):
 			}
+			// Takes up to 30 seconds, so it must not count as part of the attempt.
+			if err := run.waitForUnusedTOTP(ctx); err != nil {
+				return err
+			}
 		}
 
-		if err := loginOnce(ctx, cfg, logger, mode, statusFn); err != nil {
+		run.passwordSent = false
+		attemptCtx, cancel := context.WithTimeout(ctx, timeoutDuration(cfg.Timeout))
+		err := loginOnce(attemptCtx, cfg, logger, mode, statusFn, run)
+		cancel()
+		if err != nil {
 			lastErr = err
 			logger.Warn("authentication attempt failed",
 				slog.Int("attempt", attempt),
 				slog.Any("error", err),
 			)
+			if ctx.Err() != nil {
+				return err
+			}
+			if run.passwordSent && isTimeout(err) {
+				return fmt.Errorf("login did not complete after the password was submitted, not trying again to avoid locking the account: %w", err)
+			}
 			continue
 		}
 
@@ -82,10 +102,10 @@ func runAuth(ctx context.Context, cfg *Config, logger *slog.Logger, statusFn fun
 }
 
 // loginOnce performs a single end-to-end authentication attempt.
-func loginOnce(ctx context.Context, cfg *Config, logger *slog.Logger, mode operationMode, statusFn func(string)) error {
+func loginOnce(ctx context.Context, cfg *Config, logger *slog.Logger, mode operationMode, statusFn func(string), run *loginRun) error {
 	// waitOpts builds WaitOptions for a named step, honouring per-step overrides.
 	waitOpts := func(label string) WaitOptions {
-		to := time.Duration(cfg.Timeout) * time.Second
+		to := timeoutDuration(cfg.Timeout)
 		if cfg.WaitOverrides != nil {
 			if ov, ok := cfg.WaitOverrides[label]; ok && ov.TimeoutMs > 0 {
 				to = time.Duration(ov.TimeoutMs) * time.Millisecond
@@ -100,15 +120,14 @@ func loginOnce(ctx context.Context, cfg *Config, logger *slog.Logger, mode opera
 
 	// ── Step 1: Navigate to the auth start URL ──────────────────────────────
 	logger.Info("navigating to auth start URL", slog.String("url", cfg.AuthStartURL))
-	if err := chromedp.Run(ctx, chromedp.Navigate(cfg.AuthStartURL)); err != nil {
+	if err := chromedp.Do(ctx, chromedp.Navigate(cfg.AuthStartURL)); err != nil {
 		return fmt.Errorf("navigate to auth start URL: %w", err)
 	}
 	statusFn("Navigating to login page...")
 
 	// ── Step 2: Check if already authenticated ──────────────────────────────
 	if cfg.AuthDoneURL != "" {
-		var currentURL string
-		if err := chromedp.Run(ctx, chromedp.Location(&currentURL)); err == nil {
+		if currentURL, err := chromedp.Run(ctx, chromedp.Location()); err == nil {
 			if strings.Contains(currentURL, cfg.AuthDoneURL) {
 				logger.Info("already authenticated, skipping login",
 					slog.String("currentUrl", currentURL),
@@ -121,6 +140,14 @@ func loginOnce(ctx context.Context, cfg *Config, logger *slog.Logger, mode opera
 		}
 	}
 
+	// ── Configurable stages replace the fixed sequence below ────────────────
+	if len(cfg.AuthStages) > 0 {
+		if err := run.runStages(ctx); err != nil {
+			return err
+		}
+		return finishLogin(ctx, cfg, logger, mode, statusFn)
+	}
+
 	// ── Step 3: Wait for the username field ─────────────────────────────────
 	if cfg.UsernameSelector != "" {
 		if err := smartWait(ctx, cfg.UsernameSelector, waitOpts("username"), logger); err != nil {
@@ -130,10 +157,7 @@ func loginOnce(ctx context.Context, cfg *Config, logger *slog.Logger, mode opera
 		rs := resolveSelector(cfg.UsernameSelector, logger)
 		statusFn("Filling credentials...")
 		logger.Debug("filling username field")
-		if err := chromedp.Run(ctx,
-			chromedp.Clear(cfg.UsernameSelector, rs.byOption),
-			chromedp.SendKeys(cfg.UsernameSelector, cfg.UsernameValue, rs.byOption),
-		); err != nil {
+		if err := chromedp.Do(ctx, rs.fill(cfg.UsernameValue)); err != nil {
 			return fmt.Errorf("fill username: %w", err)
 		}
 	}
@@ -145,17 +169,11 @@ func loginOnce(ctx context.Context, cfg *Config, logger *slog.Logger, mode opera
 		if !quickCheck(ctx, cfg.PasswordSelector, logger) {
 			logger.Info("password field not yet visible, clicking intermediate submit")
 			rsSubmit := resolveSelector(cfg.SubmitSelector, logger)
-			if err := chromedp.Run(ctx,
-				chromedp.Click(cfg.SubmitSelector, rsSubmit.byOption),
-			); err != nil {
+			if err := chromedp.Do(ctx, rsSubmit.click()); err != nil {
 				return fmt.Errorf("click intermediate submit: %w", err)
 			}
-			if cfg.WaitAfterSubmitMs > 0 {
-				select {
-				case <-ctx.Done():
-					return ctx.Err()
-				case <-time.After(time.Duration(cfg.WaitAfterSubmitMs) * time.Millisecond):
-				}
+			if err := sleepContext(ctx, time.Duration(cfg.WaitAfterSubmitMs)*time.Millisecond); err != nil {
+				return err
 			}
 		}
 	}
@@ -168,10 +186,8 @@ func loginOnce(ctx context.Context, cfg *Config, logger *slog.Logger, mode opera
 
 		rsPass := resolveSelector(cfg.PasswordSelector, logger)
 		logger.Debug("filling password field")
-		if err := chromedp.Run(ctx,
-			chromedp.Clear(cfg.PasswordSelector, rsPass.byOption),
-			chromedp.SendKeys(cfg.PasswordSelector, cfg.PasswordValue, rsPass.byOption),
-		); err != nil {
+		run.passwordSent = true
+		if err := chromedp.Do(ctx, rsPass.fill(cfg.PasswordValue)); err != nil {
 			return fmt.Errorf("fill password: %w", err)
 		}
 	}
@@ -183,7 +199,7 @@ func loginOnce(ctx context.Context, cfg *Config, logger *slog.Logger, mode opera
 	}
 
 	if cfg.TOTPSecret != "" && cfg.TOTPSelector != "" && totpStep == 1 {
-		if err := fillTOTP(ctx, cfg, logger, waitOpts); err != nil {
+		if err := fillTOTP(ctx, cfg, logger, waitOpts, run); err != nil {
 			return err
 		}
 	}
@@ -192,24 +208,18 @@ func loginOnce(ctx context.Context, cfg *Config, logger *slog.Logger, mode opera
 	if cfg.SubmitSelector != "" {
 		rsSubmit := resolveSelector(cfg.SubmitSelector, logger)
 		logger.Info("clicking submit button")
-		if err := chromedp.Run(ctx,
-			chromedp.Click(cfg.SubmitSelector, rsSubmit.byOption),
-		); err != nil {
+		if err := chromedp.Do(ctx, rsSubmit.click()); err != nil {
 			return fmt.Errorf("click submit: %w", err)
 		}
 		statusFn("Waiting for authentication...")
-		if cfg.WaitAfterSubmitMs > 0 {
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			case <-time.After(time.Duration(cfg.WaitAfterSubmitMs) * time.Millisecond):
-			}
+		if err := sleepContext(ctx, time.Duration(cfg.WaitAfterSubmitMs)*time.Millisecond); err != nil {
+			return err
 		}
 	}
 
 	// ── Step 8: TOTP at step 2 (after first main submit) ────────────────────
 	if cfg.TOTPSecret != "" && cfg.TOTPSelector != "" && (totpStep == 2) {
-		if err := fillTOTP(ctx, cfg, logger, waitOpts); err != nil {
+		if err := fillTOTP(ctx, cfg, logger, waitOpts, run); err != nil {
 			return err
 		}
 		// Prefer a TOTP-specific submit selector for step 2, falling back to
@@ -221,15 +231,19 @@ func loginOnce(ctx context.Context, cfg *Config, logger *slog.Logger, mode opera
 		if totpSubmitSelector != "" {
 			rsSubmit := resolveSelector(totpSubmitSelector, logger)
 			logger.Info("clicking submit after TOTP")
-			if err := chromedp.Run(ctx,
-				chromedp.Click(totpSubmitSelector, rsSubmit.byOption),
-			); err != nil {
+			if err := chromedp.Do(ctx, rsSubmit.click()); err != nil {
 				return fmt.Errorf("click submit after TOTP: %w", err)
 			}
 		}
 	}
 
 	// ── Step 9: Post-submit wait ─────────────────────────────────────────────
+	return finishLogin(ctx, cfg, logger, mode, statusFn)
+}
+
+// finishLogin hands over to the user or waits for the login to complete,
+// depending on the operation mode.
+func finishLogin(ctx context.Context, cfg *Config, logger *slog.Logger, mode operationMode, statusFn func(string)) error {
 	switch mode {
 	case modeManual:
 		return waitManual(ctx, cfg, logger, statusFn)
@@ -241,22 +255,19 @@ func loginOnce(ctx context.Context, cfg *Config, logger *slog.Logger, mode opera
 }
 
 // fillTOTP generates a fresh TOTP code and types it into the configured field.
-func fillTOTP(ctx context.Context, cfg *Config, logger *slog.Logger, waitOpts func(string) WaitOptions) error {
+func fillTOTP(ctx context.Context, cfg *Config, logger *slog.Logger, waitOpts func(string) WaitOptions, run *loginRun) error {
 	if err := smartWait(ctx, cfg.TOTPSelector, waitOpts("totp"), logger); err != nil {
 		return fmt.Errorf("waiting for TOTP field: %w", err)
 	}
 
-	code, err := totp.GenerateCode(cfg.TOTPSecret, time.Now())
+	code, err := run.freshTOTP(ctx)
 	if err != nil {
-		return fmt.Errorf("generate TOTP code: %w", err)
+		return err
 	}
 
 	rsTOTP := resolveSelector(cfg.TOTPSelector, logger)
 	logger.Debug("filling TOTP field")
-	if err := chromedp.Run(ctx,
-		chromedp.Clear(cfg.TOTPSelector, rsTOTP.byOption),
-		chromedp.SendKeys(cfg.TOTPSelector, code, rsTOTP.byOption),
-	); err != nil {
+	if err := chromedp.Do(ctx, rsTOTP.fill(code)); err != nil {
 		return fmt.Errorf("fill TOTP: %w", err)
 	}
 
@@ -276,7 +287,7 @@ func waitManual(ctx context.Context, cfg *Config, logger *slog.Logger, statusFn 
 // navigates to the target URL.
 func waitForAuthDone(ctx context.Context, cfg *Config, logger *slog.Logger, statusFn func(string)) error {
 	statusFn("Waiting for authentication...")
-	to := time.Duration(cfg.Timeout) * time.Second
+	to := timeoutDuration(cfg.Timeout)
 	deadline := time.NewTimer(to)
 	defer deadline.Stop()
 
@@ -291,11 +302,11 @@ func waitForAuthDone(ctx context.Context, cfg *Config, logger *slog.Logger, stat
 			return fmt.Errorf("context cancelled while waiting for auth completion: %w", ctx.Err())
 
 		case <-deadline.C:
-			return fmt.Errorf("timeout after %s waiting for authentication to complete", to)
+			return fmt.Errorf("%w after %s waiting for authentication to complete", errWaitTimeout, to)
 
 		case <-ticker.C:
-			var currentURL string
-			if err := chromedp.Run(ctx, chromedp.Location(&currentURL)); err != nil {
+			currentURL, err := chromedp.Run(ctx, chromedp.Location())
+			if err != nil {
 				logger.Debug("could not read current URL during auth wait", slog.Any("err", err))
 				continue
 			}
@@ -340,7 +351,7 @@ func waitForAuthDone(ctx context.Context, cfg *Config, logger *slog.Logger, stat
 // navigateToTarget navigates the browser to cfg.NavigateURL.
 func navigateToTarget(ctx context.Context, cfg *Config, logger *slog.Logger) error {
 	logger.Info("navigating to target URL", slog.String("url", cfg.NavigateURL))
-	if err := chromedp.Run(ctx, chromedp.Navigate(cfg.NavigateURL)); err != nil {
+	if err := chromedp.Do(ctx, chromedp.Navigate(cfg.NavigateURL)); err != nil {
 		return fmt.Errorf("navigate to target URL %q: %w", cfg.NavigateURL, err)
 	}
 	return nil

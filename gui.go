@@ -42,7 +42,10 @@ type WebatorGUI struct {
 
 // NewWebatorGUI creates the window but does not show it yet.
 func NewWebatorGUI(cfg *Config, debug bool) *WebatorGUI {
-	a := app.NewWithID("ch.eliasthecactus.webator")
+	return newStatusWindow(app.NewWithID("ch.eliasthecactus.webator"), cfg, debug)
+}
+
+func newStatusWindow(a fyne.App, cfg *Config, debug bool) *WebatorGUI {
 	icon := fyne.NewStaticResource("icon.png", iconBytes)
 	a.SetIcon(icon)
 

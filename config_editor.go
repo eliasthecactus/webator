@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -16,6 +17,7 @@ import (
 	"fyne.io/fyne/v2/app"
 	"fyne.io/fyne/v2/container"
 	"fyne.io/fyne/v2/dialog"
+	"fyne.io/fyne/v2/layout"
 	"fyne.io/fyne/v2/widget"
 )
 
@@ -72,8 +74,8 @@ func runConfigEditor(path string) error {
 	if err != nil {
 		return err
 	}
-	editor := newConfigEditor(cleanPath, cfg, !exists, enabled, workingPath)
-	editor.run()
+	a := app.NewWithID("ch.eliasthecactus.webator.config-editor")
+	newConfigEditor(a, cleanPath, cfg, !exists, enabled, workingPath).run()
 	return nil
 }
 
@@ -112,7 +114,12 @@ func findWorkingConfig(configPath string) (string, error) {
 	var newest string
 	for _, path := range paths {
 		info, err := os.Stat(path)
-		if err != nil || !info.Mode().IsRegular() || !info.ModTime().After(configModTime) {
+		if err != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		if !info.ModTime().After(configModTime) {
+			// Outdated leftover of an earlier session. It may contain secrets.
+			_ = os.Remove(path)
 			continue
 		}
 		if newest == "" {
@@ -133,7 +140,6 @@ type configEditor struct {
 	path        string
 	missingFile bool
 	workingPath string
-	restoreWork bool
 	savedState  []byte
 	enabled     map[string]bool
 	defaults    map[string]interface{}
@@ -150,7 +156,7 @@ type configEditor struct {
 	totpSecret         *widget.Entry
 	totpSelector       *widget.Entry
 	totpSubmitSelector *widget.Entry
-	totpStep           *widget.Entry
+	totpStep           *widget.Select
 
 	submitSelector    *widget.Entry
 	doneSelector      *widget.Entry
@@ -204,20 +210,25 @@ type configEditor struct {
 	launchDebug                                                                                              bool
 	launchConfigPath                                                                                         string
 
-	destinations      []Destination
-	selectedDest      int
-	selectedURL       int
-	destList          *widget.List
-	urlList           *widget.List
-	destinationJSON   *widget.Entry
-	urlJSON           *widget.Entry
-	waitOverridesJSON *widget.Entry
+	destinations []Destination
+	selectedDest int
+	selectedURL  int
+	destList     *widget.List
+	urlList      *widget.List
+
+	// waitOverrides keeps the loaded overrides; waitFields edits the known ones.
+	waitOverrides map[string]WaitOverride
+	waitFields    map[string]*widget.Entry
+
+	simpleLogin *fyne.Container // selectors that login stages make unnecessary
+	stagesNote  *widget.Label
+	tester      *selectorTester
+	stages      *stageListEditor
 
 	status *widget.Label
 }
 
-func newConfigEditor(path string, cfg Config, missingFile bool, enabled map[string]bool, workingPath string) *configEditor {
-	a := app.NewWithID("ch.eliasthecactus.webator.config-editor")
+func newConfigEditor(a fyne.App, path string, cfg Config, missingFile bool, enabled map[string]bool, workingPath string) *configEditor {
 	icon := fyne.NewStaticResource("icon.png", iconBytes)
 	a.SetIcon(icon)
 
@@ -227,13 +238,23 @@ func newConfigEditor(path string, cfg Config, missingFile bool, enabled map[stri
 		missingFile: missingFile,
 		workingPath: workingPath,
 		status:      widget.NewLabel(""),
-		enabled:     enabled,
+		tester:      newSelectorTester(),
 	}
+	e.status.Wrapping = fyne.TextWrapWord
 	defaultData, _ := json.Marshal(defaultConfig())
 	_ = json.Unmarshal(defaultData, &e.defaults)
 	e.window = a.NewWindow("webator - Config Editor")
 	e.window.SetIcon(icon)
+	e.window.SetCloseIntercept(e.requestClose)
+	e.window.Resize(fyne.NewSize(900, 720))
+	e.load(cfg, enabled)
+	return e
+}
 
+// load fills the editor with cfg. enabled lists the settings that are present
+// in the file.
+func (e *configEditor) load(cfg Config, enabled map[string]bool) {
+	e.enabled = enabled
 	e.authStartURL = entry(cfg.AuthStartURL)
 	e.authDoneURL = entry(cfg.AuthDoneURL)
 	e.navigateURL = entry(cfg.NavigateURL)
@@ -244,7 +265,8 @@ func newConfigEditor(path string, cfg Config, missingFile bool, enabled map[stri
 	e.totpSecret = passwordEntry(cfg.TOTPSecret)
 	e.totpSelector = entry(cfg.TOTPSelector)
 	e.totpSubmitSelector = entry(cfg.TOTPSubmitSelector)
-	e.totpStep = entry(strconv.Itoa(cfg.TOTPStep))
+	e.totpStep = widget.NewSelect([]string{totpStepBefore, totpStepAfter}, nil)
+	e.totpStep.SetSelected(totpStepLabel(cfg.TOTPStep))
 	e.submitSelector = entry(cfg.SubmitSelector)
 	e.doneSelector = entry(cfg.DoneSelector)
 	e.waitAfterSubmitMs = entry(strconv.Itoa(cfg.WaitAfterSubmitMs))
@@ -297,16 +319,21 @@ func newConfigEditor(path string, cfg Config, missingFile bool, enabled map[stri
 	e.destinations = append([]Destination(nil), cfg.Destinations...)
 	e.selectedDest = -1
 	e.selectedURL = -1
-	e.destinationJSON = multiJSONEntry(map[string]interface{}{})
-	e.urlJSON = multiJSONEntry(map[string]interface{}{})
-	e.waitOverridesJSON = multiJSONEntry(cfg.WaitOverrides)
+	e.waitOverrides = cfg.WaitOverrides
+	e.waitFields = map[string]*widget.Entry{}
+	for _, name := range waitOverrideNames {
+		e.waitFields[name] = entry(optionalInt(cfg.WaitOverrides[name].TimeoutMs))
+		e.waitFields[name].SetPlaceHolder("Same as timeout")
+	}
+	e.stages = newStageListEditor(e.app, e.window, cfg.AuthStages, e.stagesChanged)
+	e.stages.testButton = func(field *widget.Entry, report func(string, bool)) fyne.CanvasObject {
+		return e.testButton(field, func() Config { return Config{} }, report)
+	}
 
 	e.initDestinationLists()
 	e.window.SetContent(e.content())
-	e.window.SetCloseIntercept(e.requestClose)
-	e.window.Resize(fyne.NewSize(900, 720))
+	e.stagesChanged()
 	e.markSaved()
-	return e
 }
 
 func (e *configEditor) run() {
@@ -317,13 +344,8 @@ func (e *configEditor) run() {
 		e.askCreate()
 	}
 	e.app.Run()
-	if e.restoreWork {
-		cfg, enabled, err := loadEditorConfig(e.workingPath)
-		if err != nil {
-			return
-		}
-		newConfigEditor(e.path, cfg, false, enabled, "").run()
-	}
+	e.tester.close()
+	e.removeLaunchConfig()
 }
 
 func (e *configEditor) askCreate() {
@@ -345,9 +367,19 @@ func (e *configEditor) askRestoreWork() {
 		"A newer unsaved launch snapshot was found for this config. Load it and continue editing from that state?",
 		func(ok bool) {
 			if ok {
-				e.restoreWork = true
-				e.app.Quit()
+				cfg, enabled, err := loadEditorConfig(e.workingPath)
+				if err != nil {
+					e.setStatus(fmt.Sprintf("could not restore: %v", err), true)
+					return
+				}
+				saved := e.savedState
+				e.load(cfg, enabled)
+				e.savedState = saved // the restored changes are not saved yet
+				// Keep the only copy on disk until it is saved or discarded.
+				e.launchConfigPath = e.workingPath
+				return
 			}
+			_ = os.Remove(e.workingPath)
 		},
 		e.window,
 	)
@@ -361,154 +393,142 @@ func (e *configEditor) content() fyne.CanvasObject {
 	)
 
 	tabs := container.NewAppTabs(
-		container.NewTabItem("Auth", scroll(e.authForm())),
+		container.NewTabItem("Login", scroll(e.authForm())),
+		container.NewTabItem("Login Stages", e.stages.content()),
 		container.NewTabItem("Browser", scroll(e.browserForm())),
-		container.NewTabItem("Timing", scroll(e.timingForm())),
+		container.NewTabItem("Timing & Logging", scroll(e.timingForm())),
 		container.NewTabItem("Destinations", e.destinationsPane()),
-		container.NewTabItem("Wait Overrides", e.rawJSONPane(e.waitOverridesJSON, "wait_overrides")),
 	)
 	tabs.SetTabLocation(container.TabLocationTop)
 
 	launch := widget.NewButton("Launch", func() { e.launch() })
 	save := widget.NewButton("Save", func() { e.save() })
+	save.Importance = widget.HighImportance
 	closeBtn := widget.NewButton("Close", e.requestClose)
-	footer := container.NewBorder(nil, nil, e.status, container.NewHBox(closeBtn, launch, save), nil)
+	footer := container.NewVBox(e.status, container.NewHBox(layout.NewSpacer(), closeBtn, launch, save))
 
 	return container.NewBorder(header, footer, nil, nil, tabs)
 }
 
-type settingRow struct {
-	label string
-	help  string
-	field fyne.CanvasObject
+// rows builds the rows of root-level settings.
+func (e *configEditor) rows(settings ...settingRow) []fyne.CanvasObject {
+	objects := make([]fyne.CanvasObject, 0, len(settings))
+	for _, setting := range settings {
+		objects = append(objects, e.settingRowObject(setting))
+	}
+	return objects
 }
 
-func (e *configEditor) helpForm(rows []settingRow) fyne.CanvasObject {
-	items := make([]fyne.CanvasObject, 0, len(rows))
-	for _, row := range rows {
-		row := row
-		key := settingKey(row.label)
-		label := widget.NewLabel(row.label)
-		help := widget.NewButton("?", func() {
-			dialog.ShowInformation(row.label, row.help+e.defaultHelp(key), e.window)
-		})
-		help.Importance = widget.LowImportance
-		use := widget.NewCheck("Use", func(active bool) {
-			e.enabled[key] = active
-			setEnabled(row.field, active)
-		})
-		use.SetChecked(e.enabled[key])
-		setEnabled(row.field, e.enabled[key])
-		left := container.NewBorder(nil, nil, nil, container.NewHBox(use, help), label)
-		items = append(items, container.NewBorder(nil, nil, left, nil, row.field))
-	}
-	return container.NewVBox(items...)
-}
-
-func settingKey(label string) string {
-	overrides := map[string]string{
-		"Auth done URL": "auth_done_url", "Embedded webview": "webview", "Kiosk close label": "kiosk_close_button_label",
-		"Kiosk close button": "kiosk_close_button", "Kiosk printing": "kiosk_printing", "Start maximized": "start_maximized",
-		"Kiosk close position": "kiosk_close_button_position", "Kiosk close swap position": "kiosk_close_button_swap_position",
-		"Close button": "kiosk_close_button", "Close button label": "kiosk_close_button_label",
-		"Close button position": "kiosk_close_button_position", "Close button swap position": "kiosk_close_button_swap_position",
-		"Ignore certificate errors": "ignore_cert_errors", "Allow developer tools": "disable_dev_tools",
-		"Allow context menu": "disable_context_menu", "Allow touch adjustment UI": "disable_touch_adjustment",
-		"Allow translate prompts": "disable_translate", "Allow pinch zoom": "disable_pinch",
-		"Run first-run checks": "no_first_run", "Run default browser check": "no_default_browser_check",
-		"Timeout seconds": "timeout", "Retry delay ms": "retry_delay_ms", "Poll interval ms": "poll_interval_ms",
-	}
-	if key, ok := overrides[label]; ok {
-		return key
-	}
-	return strings.ReplaceAll(strings.ToLower(label), " ", "_")
-}
-
-func (e *configEditor) defaultHelp(key string) string {
-	if value, ok := e.defaults[key]; ok {
-		return fmt.Sprintf("\n\nDefault: %v", value)
-	}
-	return "\n\nDefault: not set"
-}
-
-func setEnabled(object fyne.CanvasObject, enabled bool) {
-	if field, ok := object.(interface {
-		Enable()
-		Disable()
-	}); ok {
-		if enabled {
-			field.Enable()
-		} else {
-			field.Disable()
-		}
+// stagesChanged shows the simple login settings only while they are in use.
+func (e *configEditor) stagesChanged() {
+	active := len(e.stages.stages) > 0
+	e.enabled["auth_stages"] = active
+	if active {
+		e.simpleLogin.Hide()
+		e.stagesNote.Show()
+	} else {
+		e.simpleLogin.Show()
+		e.stagesNote.Hide()
 	}
 }
 
 func (e *configEditor) authForm() fyne.CanvasObject {
-	return e.helpForm([]settingRow{
-		{"Auth start URL", "URL where the login flow begins.", e.authStartURL},
-		{"Auth done URL", "URL substring that marks authentication as complete in full-auto mode.", e.authDoneURL},
-		{"Navigate URL", "Target URL to open after authentication succeeds.", e.navigateURL},
-		{"Username selector", "CSS or XPath selector for the username input.", e.usernameSelector},
-		{"Username value", "Username or email to type into the username field.", e.usernameValue},
-		{"Password selector", "CSS or XPath selector for the password input.", e.passwordSelector},
-		{"Password value", "Password to type. This is saved into the JSON file.", e.passwordValue},
-		{"TOTP secret", "Base32 TOTP secret used to generate MFA codes. This is saved into the JSON file.", e.totpSecret},
-		{"TOTP selector", "CSS or XPath selector for the TOTP/MFA code input.", e.totpSelector},
-		{"TOTP submit selector", "Optional button selector used after filling TOTP in step 2. Falls back to submit selector.", e.totpSubmitSelector},
-		{"TOTP step", "1 means fill TOTP before the main submit. 2 means submit first, then fill TOTP.", e.totpStep},
-		{"Submit selector", "CSS or XPath selector for the main submit button.", e.submitSelector},
-		{"Done selector", "Optional selector whose appearance marks login success.", e.doneSelector},
-		{"Wait after submit ms", "Extra delay after clicking submit, useful for slow multi-step login pages.", e.waitAfterSubmitMs},
-	})
+	e.stagesNote = widget.NewLabel("The login pages are described in the Login Stages tab. The simple username, password and TOTP selectors are hidden, because they are not used.")
+	e.stagesNote.Wrapping = fyne.TextWrapWord
+	e.simpleLogin = formSection("Simple login", "For username, password and an optional TOTP code, in this order. For anything else, use the Login Stages tab.", e.rows(
+		settingRow{"username_selector", "Username selector", "CSS or XPath selector for the username input.", e.usernameSelector},
+		settingRow{"password_selector", "Password selector", "CSS or XPath selector for the password input.", e.passwordSelector},
+		settingRow{"submit_selector", "Submit selector", "CSS or XPath selector for the main submit button.", e.submitSelector},
+		settingRow{"totp_selector", "TOTP selector", "CSS or XPath selector for the TOTP/MFA code input.", e.totpSelector},
+		settingRow{"totp_step", "TOTP is asked for", "Whether the code is on the same page as the password (totp_step 1) or on the next one (totp_step 2).", e.totpStep},
+		settingRow{"totp_submit_selector", "TOTP submit selector", "Optional button selector used after the code when it is asked for on the next page. Falls back to the submit selector.", e.totpSubmitSelector},
+	)...)
+	return container.NewVBox(
+		formSection("Addresses", "", e.rows(
+			settingRow{"auth_start_url", "Auth start URL", "URL where the login flow begins.", e.authStartURL},
+			settingRow{"auth_done_url", "Auth done URL", "URL substring that marks authentication as complete in full-auto mode.", e.authDoneURL},
+			settingRow{"navigate_url", "Navigate URL", "Target URL to open after authentication succeeds.", e.navigateURL},
+			settingRow{"done_selector", "Done selector", "Optional selector whose appearance marks login success.", e.doneSelector},
+		)...),
+		formSection("Credentials", "", e.rows(
+			settingRow{"username_value", "Username", "Username or email to type into the username field. Can also come from the environment variable WEBATOR_USERNAME.", e.usernameValue},
+			settingRow{"password_value", "Password", "Password to type. This is saved into the JSON file. To keep it out, use the environment variable WEBATOR_PASSWORD or --password-stdin.", e.passwordValue},
+			settingRow{"totp_secret", "TOTP secret", "Base32 TOTP secret used to generate MFA codes. This is saved into the JSON file. To keep it out, use the environment variable WEBATOR_TOTP_SECRET.", e.totpSecret},
+		)...),
+		e.stagesNote,
+		e.simpleLogin,
+	)
 }
 
 func (e *configEditor) browserForm() fyne.CanvasObject {
-	return e.helpForm([]settingRow{
-		{"Headless", "Run Chrome without a visible browser window.", e.headless},
-		{"App mode", "Open Chrome with --app=URL, hiding the address bar and tabs.", e.appMode},
-		{"Kiosk", "Run the browser fullscreen/kiosk-style.", e.kiosk},
-		{"Close button", "Show the injected Close button. When not explicitly set, it is enabled only in kiosk mode.", e.kioskCloseButton},
-		{"Close button label", "Text shown on the injected Close button.", e.kioskCloseButtonLabel},
-		{"Close button position", "Corner for the injected Close button.", e.kioskCloseButtonPosition},
-		{"Close button swap position", "Allow a right-click or press-and-hold to move the Close button across the screen.", e.kioskCloseButtonSwapPosition},
-		{"Browser controls", "Show injected Back, Forward, and Refresh controls. Useful in kiosk or app mode.", e.browserControls},
-		{"Browser controls position", "Corner for the injected browser controls.", e.browserControlsPosition},
-		{"Browser controls swap position", "Allow a right-click or press-and-hold to move the controls across the screen.", e.browserControlsSwapPosition},
-		{"Start maximized", "Maximize the browser window after launch, including app mode.", e.startMaximized},
-		{"Embedded webview", "Use the native embedded webview instead of launching Chrome or Edge.", e.webview},
-		{"Webview title", "Optional title for the embedded webview window.", e.webviewTitle},
-		{"Incognito", "Launch Chrome/Edge in a private session.", e.incognito},
-		{"Browser path", "Explicit path to Chrome or Edge. Leave empty for auto-detect.", e.browserPath},
-		{"Viewport width", "Headless viewport width in pixels.", e.viewportWidth},
-		{"Viewport height", "Headless viewport height in pixels.", e.viewportHeight},
-		{"User agent", "Browser User-Agent string. Leave default unless a site requires a specific UA.", e.userAgent},
-		{"Proxy", "HTTP/HTTPS proxy URL, for example http://proxy:8080.", e.proxy},
-		{"Ignore cert errors", "Launch Chrome with certificate errors ignored. Use only for trusted internal/dev sites.", e.ignoreCertErrors},
-		{"Allow context menu", "When enabled, right-click context menus are allowed. Disabled blocks them.", e.disableContextMenu},
-		{"Allow developer tools", "When enabled, developer tools are allowed. Disabled blocks them.", e.disableDevTools},
-		{"Allow translate prompts", "When enabled, browser translation prompts are allowed.", e.disableTranslate},
-		{"Allow pinch zoom", "When enabled, pinch/zoom gestures are allowed.", e.disablePinch},
-		{"Allow touch adjustment UI", "When enabled, browser touch adjustment UI is allowed.", e.disableTouchAdjustment},
-		{"Kiosk printing", "Enable kiosk-friendly printing behavior.", e.kioskPrinting},
-		{"Disable features", "Comma-separated Chrome features to disable in addition to webator defaults.", e.disableFeatures},
-		{"Edge kiosk type", "Microsoft Edge kiosk type used when kiosk is enabled.", e.edgeKioskType},
-		{"Run first-run checks", "When enabled, Chrome/Edge first-run checks are allowed.", e.noFirstRun},
-		{"Run default browser check", "When enabled, default-browser checks and prompts are allowed.", e.noDefaultBrowserCheck},
-		{"Overscroll history navigation", "Chrome overscroll history navigation setting.", e.overscrollHistoryNavigation},
-		{"Pull to refresh", "Chrome pull-to-refresh setting.", e.pullToRefresh},
-	})
+	return container.NewVBox(
+		formSection("Window", "", e.rows(
+			settingRow{"headless", "Headless", "Run Chrome without a visible browser window.", e.headless},
+			settingRow{"app_mode", "App mode", "Open Chrome with --app=URL, hiding the address bar and tabs.", e.appMode},
+			settingRow{"kiosk", "Kiosk", "Run the browser fullscreen/kiosk-style.", e.kiosk},
+			settingRow{"start_maximized", "Start maximized", "Maximize the browser window after launch, including app mode.", e.startMaximized},
+			settingRow{"incognito", "Incognito", "Launch Chrome/Edge in a private session.", e.incognito},
+			settingRow{"viewport_width", "Viewport width", "Headless viewport width in pixels.", e.viewportWidth},
+			settingRow{"viewport_height", "Viewport height", "Headless viewport height in pixels.", e.viewportHeight},
+		)...),
+		formSection("Buttons shown in the page", "", e.rows(
+			settingRow{"kiosk_close_button", "Close button", "Show the injected Close button. When not explicitly set, it is enabled only in kiosk mode.", e.kioskCloseButton},
+			settingRow{"kiosk_close_button_label", "Close button label", "Text shown on the injected Close button.", e.kioskCloseButtonLabel},
+			settingRow{"kiosk_close_button_position", "Close button position", "Corner for the injected Close button.", e.kioskCloseButtonPosition},
+			settingRow{"kiosk_close_button_swap_position", "Close button can be moved", "Allow a right-click or press-and-hold to move the Close button across the screen.", e.kioskCloseButtonSwapPosition},
+			settingRow{"browser_controls", "Browser controls", "Show injected Back, Forward, and Refresh controls. Useful in kiosk or app mode.", e.browserControls},
+			settingRow{"browser_controls_position", "Controls position", "Corner for the injected browser controls.", e.browserControlsPosition},
+			settingRow{"browser_controls_swap_position", "Controls can be moved", "Allow a right-click or press-and-hold to move the controls across the screen.", e.browserControlsSwapPosition},
+		)...),
+		formSection("Permissions", "", e.rows(
+			settingRow{"disable_context_menu", "Context menu", "When off, right-click context menus are blocked.", e.disableContextMenu},
+			settingRow{"disable_dev_tools", "Developer tools", "When off, developer tools are blocked.", e.disableDevTools},
+			settingRow{"disable_translate", "Translate prompts", "When on, browser translation prompts are allowed.", e.disableTranslate},
+			settingRow{"disable_pinch", "Pinch zoom", "When on, pinch/zoom gestures are allowed.", e.disablePinch},
+			settingRow{"disable_touch_adjustment", "Touch adjustment UI", "When on, browser touch adjustment UI is allowed.", e.disableTouchAdjustment},
+			settingRow{"kiosk_printing", "Kiosk printing", "Enable kiosk-friendly printing behavior.", e.kioskPrinting},
+			settingRow{"overscroll_history_navigation", "Swipe to go back", "Going back or forward by swiping: 0 = off, 1 = on, 2 = touchscreen only.", e.overscrollHistoryNavigation},
+			settingRow{"pull_to_refresh", "Pull to refresh", "0 = off, 1 = on, 2 = touchscreen only.", e.pullToRefresh},
+		)...),
+		formSection("Network", "", e.rows(
+			settingRow{"proxy", "Proxy", "HTTP/HTTPS proxy URL, for example http://proxy:8080.", e.proxy},
+			settingRow{"ignore_cert_errors", "Certificate errors", "Launch Chrome with certificate errors ignored. Use only for trusted internal/dev sites.", e.ignoreCertErrors},
+			settingRow{"user_agent", "User agent", "Browser User-Agent string. Leave empty to use the browser's own.", e.userAgent},
+		)...),
+		formSection("Advanced", "", e.rows(
+			settingRow{"browser_path", "Browser path", "Explicit path to Chrome or Edge. Leave empty for auto-detect.", e.browserPath},
+			settingRow{"edge_kiosk_type", "Edge kiosk type", "Microsoft Edge kiosk type used when kiosk is enabled.", e.edgeKioskType},
+			settingRow{"disable_features", "Disable features", "Comma-separated Chrome features to disable in addition to webator defaults.", e.disableFeatures},
+			settingRow{"no_first_run", "First-run checks", "When on, Chrome/Edge first-run checks are allowed.", e.noFirstRun},
+			settingRow{"no_default_browser_check", "Default browser check", "When on, default-browser checks and prompts are allowed.", e.noDefaultBrowserCheck},
+			settingRow{"webview", "Embedded webview", "Use the native embedded webview instead of launching Chrome or Edge. Does not support login stages or destinations.", e.webview},
+			settingRow{"webview_title", "Webview title", "Optional title for the embedded webview window.", e.webviewTitle},
+		)...),
+	)
 }
 
+// waitOverrideNames are the steps of the simple login with their own timeout.
+var waitOverrideNames = []string{"username", "password", "totp"}
+
 func (e *configEditor) timingForm() fyne.CanvasObject {
-	return e.helpForm([]settingRow{
-		{"Timeout seconds", "Global timeout for the login flow.", e.timeout},
-		{"Retry count", "Number of retry attempts after a failed login attempt.", e.retryCount},
-		{"Retry delay ms", "Delay between retry attempts in milliseconds.", e.retryDelayMs},
-		{"Poll interval ms", "How often webator checks for elements while waiting.", e.pollInterval},
-		{"Log level", "Minimum log level written to the log output.", e.logLevel},
-		{"Log file", "Path to the JSON log file. Leave empty for the default temp log file.", e.logFile},
-	})
+	var waits []fyne.CanvasObject
+	for i, label := range []string{"Username field (ms)", "Password field (ms)", "TOTP field (ms)"} {
+		waits = append(waits, formRow(e.window, label, "How long to wait for this field of the simple login. Leave empty to use the general timeout. Login stages have their own timeout.", e.waitFields[waitOverrideNames[i]]))
+	}
+	return container.NewVBox(
+		formSection("Login", "", e.rows(
+			settingRow{"timeout", "Timeout (seconds)", "Limit for one login attempt, 0 for no limit.", e.timeout},
+			settingRow{"retry_count", "Retries", "How often a failed login attempt is repeated. Webator does not repeat a login that timed out after the password was submitted, so that accounts are not locked.", e.retryCount},
+			settingRow{"retry_delay_ms", "Retry delay (ms)", "Delay between retry attempts in milliseconds.", e.retryDelayMs},
+			settingRow{"wait_after_submit_ms", "Wait after submit (ms)", "Extra delay after clicking submit, useful for slow multi-step login pages.", e.waitAfterSubmitMs},
+			settingRow{"poll_interval_ms", "Poll interval (ms)", "How often webator checks for elements while waiting.", e.pollInterval},
+		)...),
+		formSection("Waiting for single fields", "", waits...),
+		formSection("Logging", "", e.rows(
+			settingRow{"log_level", "Log level", "Minimum log level written to the log output.", e.logLevel},
+			settingRow{"log_file", "Log file", "Path to the JSON log file. Leave empty for the default temp log file.", e.logFile},
+		)...),
+	)
 }
 
 func (e *configEditor) initDestinationLists() {
@@ -642,17 +662,11 @@ func (e *configEditor) destinationsPane() fyne.CanvasObject {
 	return split
 }
 
-type scopedField struct {
-	key, label, help, kind string
-	required               bool
-}
-
 func (e *configEditor) openDestinationEditor(index int) {
 	if index < 0 || index >= len(e.destinations) {
 		return
 	}
-	fields := scopedFields(false)
-	e.openScopedEditor("Destination settings", scopedJSON(e.destinations[index], "urls"), fields, func(raw map[string]json.RawMessage) error {
+	e.openScopedEditor("Destination settings", scopedJSON(e.destinations[index], "urls"), scopedSections(false), func(raw map[string]json.RawMessage) error {
 		previous := e.destinations[index]
 		urls := e.destinations[index].URLs
 		data, err := json.Marshal(raw)
@@ -679,8 +693,7 @@ func (e *configEditor) openURLEditor(destinationIndex, urlIndex int) {
 	if destinationIndex < 0 || destinationIndex >= len(e.destinations) || urlIndex < 0 || urlIndex >= len(e.destinations[destinationIndex].URLs) {
 		return
 	}
-	fields := scopedFields(true)
-	e.openScopedEditor("URL settings", scopedJSON(e.destinations[destinationIndex].URLs[urlIndex]), fields, func(raw map[string]json.RawMessage) error {
+	e.openScopedEditor("URL settings", scopedJSON(e.destinations[destinationIndex].URLs[urlIndex]), scopedSections(true), func(raw map[string]json.RawMessage) error {
 		previous := e.destinations[destinationIndex].URLs[urlIndex]
 		data, err := json.Marshal(raw)
 		if err != nil {
@@ -700,153 +713,11 @@ func (e *configEditor) openURLEditor(destinationIndex, urlIndex int) {
 	})
 }
 
-func scopedFields(url bool) []scopedField {
-	fields := []scopedField{
-		{"tag", "Tag", "Optional tag used by destination filtering.", "string", false},
-		{"username_selector", "Username selector", "CSS or XPath selector for the username input.", "string", false},
-		{"username_value", "Username value", "Username or email to type.", "string", false},
-		{"password_selector", "Password selector", "CSS or XPath selector for the password input.", "string", false},
-		{"password_value", "Password value", "Password to type. It is saved in this config file.", "string", false},
-		{"totp_secret", "TOTP secret", "Base32 secret used to generate MFA codes.", "string", false},
-		{"totp_selector", "TOTP selector", "CSS or XPath selector for the MFA input.", "string", false},
-		{"totp_step", "TOTP step", "1 fills MFA before submit; 2 fills MFA after submit.", "int", false},
-		{"submit_selector", "Submit selector", "Selector for the main submit button.", "string", false},
-		{"totp_submit_selector", "TOTP submit selector", "Optional selector clicked after MFA in step 2.", "string", false},
-		{"done_selector", "Done selector", "Selector whose appearance confirms login success.", "string", false},
-		{"wait_after_submit_ms", "Wait after submit ms", "Extra delay after submit.", "int", false},
-		{"ignore_cert_errors", "Ignore certificate errors", "Override the root certificate-error behavior for this selection.", "bool", false},
-		{"kiosk", "Kiosk", "Override the root kiosk behavior.", "bool", false},
-		{"kiosk_close_button", "Close button", "Override visibility of the injected Close button.", "bool", false},
-		{"kiosk_close_button_label", "Close button label", "Override the Close button label.", "string", false},
-		{"kiosk_close_button_position", "Close button position", "Corner for the Close button.", "position", false},
-		{"kiosk_close_button_swap_position", "Close button swap position", "Allow hold/right-click to move Close to the opposite side.", "bool", false},
-		{"browser_controls", "Browser controls", "Override visibility of Back, Forward, and Refresh controls.", "bool", false},
-		{"browser_controls_position", "Browser controls position", "Corner for browser controls.", "position", false},
-		{"browser_controls_swap_position", "Browser controls swap position", "Allow hold/right-click to move controls to the opposite side.", "bool", false},
-		{"start_maximized", "Start maximized", "Override whether the app/browser starts maximized.", "bool", false},
-		{"app_mode", "App mode", "Override whether Chrome hides its regular browser chrome.", "bool", false},
-		{"incognito", "Incognito", "Override whether the browser uses a private session.", "bool", false},
-		{"disable_context_menu", "Context menu", "Enabled allows right-click context menus; disabled blocks them.", "inverted-bool", false},
-		{"disable_dev_tools", "Developer tools", "Enabled allows developer tools; disabled blocks them.", "inverted-bool", false},
-		{"disable_translate", "Translate prompts", "Enabled allows browser translation prompts; disabled blocks them.", "inverted-bool", false},
-		{"disable_pinch", "Pinch zoom", "Enabled allows pinch/zoom gestures; disabled blocks them.", "inverted-bool", false},
-		{"disable_touch_adjustment", "Touch adjustment UI", "Enabled allows browser touch adjustment UI; disabled blocks it.", "inverted-bool", false},
-		{"kiosk_printing", "Kiosk printing", "Override kiosk-friendly printing behavior.", "bool", false},
-		{"no_first_run", "First-run checks", "Enabled allows first-run checks; disabled skips them.", "inverted-bool", false},
-		{"no_default_browser_check", "Default browser check", "Enabled allows default-browser checks; disabled skips them.", "inverted-bool", false},
-	}
-	if url {
-		return append([]scopedField{{"label", "Label", "Name shown in the destination picker.", "string", true}, {"auth_start_url", "Auth start URL", "URL where this login begins.", "string", false}, {"auth_done_url", "Auth done URL", "URL substring that marks authentication complete.", "string", false}, {"navigate_url", "Navigate URL", "Target URL after login.", "string", false}}, fields...)
-	}
-	return append([]scopedField{{"name", "Name", "Name shown in the destination picker.", "string", true}}, fields...)
-}
-
-func (e *configEditor) openScopedEditor(title string, values map[string]json.RawMessage, fields []scopedField, onSave func(map[string]json.RawMessage) error) {
-	window := e.app.NewWindow("webator - " + title)
-	rows := make([]fyne.CanvasObject, 0, len(fields))
-	writes := make([]func() error, 0, len(fields))
-	updated := map[string]json.RawMessage{}
-	for key, value := range values {
-		updated[key] = value
-	}
-	for _, definition := range fields {
-		definition := definition
-		active := definition.required || values[definition.key] != nil
-		var field fyne.CanvasObject
-		var write func() error
-		switch definition.kind {
-		case "bool", "inverted-bool":
-			selectField := widget.NewSelect([]string{triAuto, triEnabled, triDisabled}, nil)
-			selectField.SetSelected(triAuto)
-			if raw := values[definition.key]; raw != nil {
-				var value bool
-				if json.Unmarshal(raw, &value) == nil {
-					if definition.kind == "inverted-bool" {
-						value = !value
-					}
-					selectField.SetSelected(boolPtrToTriState(&value))
-				}
-			}
-			field = selectField
-			write = func() error {
-				if value := triStateToBoolPtr(selectField.Selected); value == nil {
-					delete(updated, definition.key)
-				} else {
-					if definition.kind == "inverted-bool" {
-						*value = !*value
-					}
-					raw, _ := json.Marshal(*value)
-					updated[definition.key] = raw
-				}
-				return nil
-			}
-		case "position":
-			selectField := positionSelect(rawString(values[definition.key]), "top-right")
-			field = selectField
-			write = func() error { raw, _ := json.Marshal(selectField.Selected); updated[definition.key] = raw; return nil }
-		default:
-			text := entry(rawString(values[definition.key]))
-			if definition.key == "password_value" || definition.key == "totp_secret" {
-				text = passwordEntry(rawString(values[definition.key]))
-			}
-			field = text
-			write = func() error {
-				if definition.kind == "int" {
-					if _, err := strconv.Atoi(text.Text); err != nil {
-						return fmt.Errorf("%s must be an integer", definition.label)
-					}
-					raw, _ := json.Marshal(mustInt(text.Text))
-					updated[definition.key] = raw
-				} else {
-					raw, _ := json.Marshal(text.Text)
-					updated[definition.key] = raw
-				}
-				return nil
-			}
-		}
-		use := widget.NewCheck("Use", func(enabled bool) {
-			setEnabled(field, enabled)
-			if !enabled {
-				delete(updated, definition.key)
-			}
-		})
-		use.SetChecked(active)
-		setEnabled(field, active)
-		help := widget.NewButton("?", func() {
-			dialog.ShowInformation(definition.label, definition.help+"\n\nDefault: inherited from the parent setting.", window)
-		})
-		help.Importance = widget.LowImportance
-		rows = append(rows, container.NewBorder(nil, nil, container.NewBorder(nil, nil, nil, container.NewHBox(use, help), widget.NewLabel(definition.label)), nil, field))
-		originalWrite := write
-		write = func() error {
-			if !use.Checked {
-				delete(updated, definition.key)
-				return nil
-			}
-			return originalWrite()
-		}
-		_ = write
-		writes = append(writes, write)
-	}
-	save := widget.NewButton("Save", func() {
-		for _, write := range writes {
-			if err := write(); err != nil {
-				dialog.ShowError(err, window)
-				return
-			}
-		}
-		if err := onSave(updated); err != nil {
-			dialog.ShowError(err, window)
-			return
-		}
-		window.Close()
-	})
-	window.SetContent(container.NewBorder(nil, save, nil, nil, container.NewScroll(container.NewVBox(rows...))))
-	window.Resize(fyne.NewSize(780, 700))
-	window.Show()
-}
-
+// rawString renders a JSON text or number for an entry field.
 func rawString(raw json.RawMessage) string {
+	if len(raw) == 0 {
+		return ""
+	}
 	var value interface{}
 	if json.Unmarshal(raw, &value) != nil {
 		return ""
@@ -882,31 +753,13 @@ func scopedJSON(value interface{}, skip ...string) map[string]json.RawMessage {
 	return raw
 }
 
-func (e *configEditor) rawJSONPane(entry *widget.Entry, key string) fyne.CanvasObject {
-	entry.Wrapping = fyne.TextWrapOff
-	use := widget.NewCheck("Use", func(enabled bool) {
-		e.enabled[key] = enabled
-		setEnabled(entry, enabled)
-	})
-	use.SetChecked(e.enabled[key])
-	setEnabled(entry, e.enabled[key])
-	validate := widget.NewButton("Validate "+key, func() {
-		var raw json.RawMessage
-		if err := json.Unmarshal([]byte(entry.Text), &raw); err != nil {
-			e.setStatus(err.Error(), true)
-			return
-		}
-		e.setStatus(key+" JSON is valid", false)
-	})
-	return container.NewBorder(nil, container.NewBorder(nil, nil, use, validate, nil), nil, nil, entry)
-}
-
 func (e *configEditor) save() {
 	if err := e.writeConfig(); err != nil {
 		e.setStatus(err.Error(), true)
 		return
 	}
 	e.markSaved()
+	e.removeLaunchConfig()
 	e.setStatus("Saved "+e.path, false)
 }
 
@@ -948,9 +801,6 @@ func (e *configEditor) writeConfig() error {
 }
 
 func (e *configEditor) writeConfigTo(path string) error {
-	if err := e.commitDestinationEditors(); err != nil {
-		return err
-	}
 	cfg, err := e.config()
 	if err != nil {
 		return err
@@ -1026,8 +876,6 @@ func (e *configEditor) launch() {
 		args = append(buildLaunchArgs(launchOptions{
 			AuthStartURL:    authStartURL.Text,
 			Username:        username.Text,
-			Password:        password.Text,
-			TOTPSecret:      totpSecret.Text,
 			DestinationTags: destinationTags.Text,
 			Headless:        headless.Selected,
 			Debug:           debug.Checked,
@@ -1037,17 +885,25 @@ func (e *configEditor) launch() {
 			e.setStatus(err.Error(), true)
 			return
 		}
-		cmd := exec.Command(executable, append([]string{"--config", e.launchConfigPath}, args...)...)
+		config, err := e.currentState()
+		if err != nil {
+			e.setStatus(err.Error(), true)
+			return
+		}
+		cmd := launchCommand(executable, config, args, launchSecrets(password.Text, totpSecret.Text))
 		if err := cmd.Start(); err != nil {
 			e.setStatus(fmt.Sprintf("launch failed: %v", err), true)
 			return
 		}
+		go func() { _ = cmd.Wait() }()
 		e.setStatus("Launched using the current unsaved editor state", false)
 	}, e.window).Show()
 }
 
-// writeLaunchConfig keeps the selected config untouched until Save is used.
-// The private snapshot remains available for the child process after launch.
+// writeLaunchConfig saves the editor state next to the config, which stays
+// untouched until Save is used.
+// The private snapshot allows to continue after a crash. It may contain secrets
+// and is deleted when the editor saves or closes.
 func (e *configEditor) writeLaunchConfig() error {
 	if e.launchConfigPath == "" {
 		file, err := os.CreateTemp(filepath.Dir(e.path), "."+filepath.Base(e.path)+".webator-launch-*.json")
@@ -1062,9 +918,37 @@ func (e *configEditor) writeLaunchConfig() error {
 	return e.writeConfigTo(e.launchConfigPath)
 }
 
+func (e *configEditor) removeLaunchConfig() {
+	if e.launchConfigPath == "" {
+		return
+	}
+	_ = os.Remove(e.launchConfigPath)
+	e.launchConfigPath = ""
+}
+
+// launchCommand hands the config to the child through standard input, and
+// secrets through the environment. Arguments are visible to other users.
+func launchCommand(executable string, config []byte, args, secrets []string) *exec.Cmd {
+	cmd := exec.Command(executable, append([]string{"--config", "-"}, args...)...)
+	cmd.Stdin = bytes.NewReader(config)
+	cmd.Env = append(os.Environ(), secrets...)
+	return cmd
+}
+
 type launchOptions struct {
-	AuthStartURL, Username, Password, TOTPSecret, DestinationTags, Headless string
-	Debug                                                                   bool
+	AuthStartURL, Username, DestinationTags, Headless string
+	Debug                                             bool
+}
+
+func launchSecrets(password, totpSecret string) []string {
+	var variables []string
+	if password != "" {
+		variables = append(variables, "WEBATOR_PASSWORD="+password)
+	}
+	if totpSecret != "" {
+		variables = append(variables, "WEBATOR_TOTP_SECRET="+totpSecret)
+	}
+	return variables
 }
 
 func buildLaunchArgs(options launchOptions) []string {
@@ -1076,8 +960,6 @@ func buildLaunchArgs(options launchOptions) []string {
 	}
 	appendValue("--auth-start-url", options.AuthStartURL)
 	appendValue("--username-value", options.Username)
-	appendValue("--password-value", options.Password)
-	appendValue("--totp-secret", options.TOTPSecret)
 	appendValue("--destination-tags", options.DestinationTags)
 	if options.Headless == triEnabled {
 		args = append(args, "--headless=true")
@@ -1184,18 +1066,6 @@ func (e *configEditor) marshalEnabledConfig(cfg Config) ([]byte, error) {
 	return json.MarshalIndent(raw, "", "  ")
 }
 
-func (e *configEditor) commitDestinationEditors() error {
-	return nil
-}
-
-func (e *configEditor) commitDestination() error {
-	return nil
-}
-
-func (e *configEditor) commitURL() error {
-	return nil
-}
-
 func (e *configEditor) config() (Config, error) {
 	parseInt := func(name, value string) (int, error) {
 		if value == "" {
@@ -1221,10 +1091,6 @@ func (e *configEditor) config() (Config, error) {
 		return Config{}, err
 	}
 	viewportHeight, err := parseInt("viewport_height", e.viewportHeight.Text)
-	if err != nil {
-		return Config{}, err
-	}
-	totpStep, err := parseInt("totp_step", e.totpStep.Text)
 	if err != nil {
 		return Config{}, err
 	}
@@ -1294,7 +1160,7 @@ func (e *configEditor) config() (Config, error) {
 		PullToRefresh:                pullToRefresh,
 		ViewportWidth:                viewportWidth,
 		ViewportHeight:               viewportHeight,
-		TOTPStep:                     totpStep,
+		TOTPStep:                     totpStepValue(e.totpStep.Selected),
 		WaitAfterSubmitMs:            waitAfterSubmitMs,
 		Timeout:                      timeout,
 		RetryCount:                   retryCount,
@@ -1303,20 +1169,28 @@ func (e *configEditor) config() (Config, error) {
 		LogLevel:                     e.logLevel.Selected,
 		LogFile:                      e.logFile.Text,
 	}
+	cfg.AuthStages = append([]AuthStage{}, e.stages.stages...)
 	cfg.Destinations = append([]Destination(nil), e.destinations...)
-	if err := json.Unmarshal([]byte(e.waitOverridesJSON.Text), &cfg.WaitOverrides); err != nil {
-		return Config{}, fmt.Errorf("wait_overrides JSON: %w", err)
+	cfg.WaitOverrides = map[string]WaitOverride{}
+	for name, override := range e.waitOverrides {
+		cfg.WaitOverrides[name] = override
 	}
+	for _, name := range waitOverrideNames {
+		timeout, err := parseOptionalInt(name+" field timeout", e.waitFields[name].Text)
+		if err != nil {
+			return Config{}, err
+		}
+		if delete(cfg.WaitOverrides, name); timeout > 0 {
+			cfg.WaitOverrides[name] = WaitOverride{TimeoutMs: timeout}
+		}
+	}
+	e.enabled["wait_overrides"] = len(cfg.WaitOverrides) > 0
+	normalizeConfig(&cfg)
 	return cfg, nil
 }
 
 func (e *configEditor) setStatus(text string, isError bool) {
-	if isError {
-		e.status.Importance = widget.DangerImportance
-	} else {
-		e.status.Importance = widget.SuccessImportance
-	}
-	e.status.SetText(text)
+	showStatus(e.status, text, isError)
 }
 
 func entry(value string) *widget.Entry {
@@ -1347,18 +1221,6 @@ func scroll(content fyne.CanvasObject) fyne.CanvasObject {
 	s := container.NewScroll(content)
 	s.SetMinSize(fyne.NewSize(820, 560))
 	return s
-}
-
-func multiJSONEntry(value interface{}) *widget.Entry {
-	e := widget.NewMultiLineEntry()
-	e.SetMinRowsVisible(24)
-	data, err := json.MarshalIndent(value, "", "  ")
-	if err != nil {
-		e.SetText("null")
-		return e
-	}
-	e.SetText(string(data))
-	return e
 }
 
 func boolPtrToTriState(value *bool) string {
@@ -1405,29 +1267,4 @@ func urlDisplayName(url DestinationURL, index int) string {
 		return url.NavigateURL
 	}
 	return fmt.Sprintf("URL %d", index+1)
-}
-
-func destinationEditorJSON(dest Destination) string {
-	var raw map[string]json.RawMessage
-	if err := roundTripJSON(dest, &raw); err != nil {
-		return "{}"
-	}
-	delete(raw, "urls")
-	return mustJSON(raw)
-}
-
-func mustJSON(value interface{}) string {
-	data, err := json.MarshalIndent(value, "", "  ")
-	if err != nil {
-		return "{}"
-	}
-	return string(data)
-}
-
-func roundTripJSON(in, out interface{}) error {
-	data, err := json.Marshal(in)
-	if err != nil {
-		return err
-	}
-	return json.Unmarshal(data, out)
 }

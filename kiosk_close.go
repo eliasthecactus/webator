@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/chromedp/cdproto/cdp"
 	"github.com/chromedp/cdproto/page"
 	"github.com/chromedp/cdproto/runtime"
 	"github.com/chromedp/chromedp"
@@ -51,7 +52,7 @@ func installKioskCloseButton(ctx context.Context, cfg *Config, logger *slog.Logg
 	}
 
 	var closeOnce sync.Once
-	chromedp.ListenTarget(ctx, func(ev interface{}) {
+	if err := chromedp.Listen(ctx, func(ev any) {
 		binding, ok := ev.(*runtime.EventBindingCalled)
 		if !ok || binding.Name != kioskControlsBindingName {
 			return
@@ -66,7 +67,9 @@ func installKioskCloseButton(ctx context.Context, cfg *Config, logger *slog.Logg
 			logger.Info("kiosk close button clicked")
 			closeOnce.Do(func() { go onClose() })
 		}
-	})
+	}); err != nil {
+		return fmt.Errorf("listen for browser controls: %w", err)
+	}
 
 	script, err := kioskControlsScript(kioskControlsOptions{
 		CloseEnabled:        kioskCloseButtonEnabled(cfg),
@@ -82,15 +85,16 @@ func installKioskCloseButton(ctx context.Context, cfg *Config, logger *slog.Logg
 		return err
 	}
 
-	if err := chromedp.Run(ctx,
-		runtime.Enable(),
-		page.Enable(),
-		runtime.AddBinding(kioskControlsBindingName),
-		chromedp.ActionFunc(func(ctx context.Context) error {
-			_, err := page.AddScriptToEvaluateOnNewDocument(script).WithRunImmediately(true).Do(ctx)
+	if err := chromedp.Do(ctx, chromedp.Func(func(ctx context.Context, t *chromedp.Target) error {
+		if _, err := cdp.Call(ctx, t, runtime.AddBinding, runtime.AddBindingParams{Name: kioskControlsBindingName}); err != nil {
 			return err
-		}),
-	); err != nil {
+		}
+		_, err := cdp.Call(ctx, t, page.AddScriptToEvaluateOnNewDocument, page.AddScriptToEvaluateOnNewDocumentParams{
+			Source:         script,
+			RunImmediately: new(true),
+		})
+		return err
+	})); err != nil {
 		return fmt.Errorf("install browser controls: %w", err)
 	}
 
@@ -139,7 +143,7 @@ func kioskControlsScript(options kioskControlsOptions) (string, error) {
     }
   }
   function send(command) {
-    if (typeof window[binding] === "function") window[binding](command);
+    if (typeof window[binding] === "function") window[binding](JSON.stringify(command));
   }
   function style(element) {
     element.style.cssText = [

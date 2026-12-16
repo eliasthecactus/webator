@@ -2,12 +2,32 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"time"
 
 	"github.com/chromedp/chromedp"
 )
+
+// errWaitTimeout marks errors caused by something not appearing in time.
+var errWaitTimeout = errors.New("timeout")
+
+// noTimeout stands in for "wait as long as it takes" (timeout: 0).
+const noTimeout = 100 * 365 * 24 * time.Hour
+
+// timeoutDuration converts the configured number of seconds; 0 means no limit.
+func timeoutDuration(seconds int) time.Duration {
+	if seconds <= 0 {
+		return noTimeout
+	}
+	return time.Duration(seconds) * time.Second
+}
+
+// isTimeout reports whether err means that something did not happen in time.
+func isTimeout(err error) bool {
+	return errors.Is(err, errWaitTimeout) || errors.Is(err, context.DeadlineExceeded)
+}
 
 // WaitOptions controls how smartWait polls for element visibility.
 type WaitOptions struct {
@@ -44,7 +64,7 @@ func smartWait(ctx context.Context, sel string, opts WaitOptions, logger *slog.L
 
 		case <-deadline.C:
 			elapsed := time.Since(start).Round(time.Millisecond)
-			return fmt.Errorf("timeout after %s waiting for element %q (label: %s)", elapsed, sel, opts.Label)
+			return fmt.Errorf("%w after %s waiting for element %q (label: %s)", errWaitTimeout, elapsed, sel, opts.Label)
 
 		case <-ticker.C:
 			elapsed := time.Since(start)
@@ -58,8 +78,7 @@ func smartWait(ctx context.Context, sel string, opts WaitOptions, logger *slog.L
 				warnEmitted = true
 			}
 
-			var visible bool
-			err := chromedp.Run(ctx, chromedp.Evaluate(rs.visibilityJS(), &visible))
+			visible, err := chromedp.Run(ctx, chromedp.Evaluate[bool](rs.visibilityJS()))
 
 			logger.Debug("poll attempt",
 				slog.String("selector", sel),
@@ -90,8 +109,8 @@ func smartWait(ctx context.Context, sel string, opts WaitOptions, logger *slog.L
 func quickCheck(ctx context.Context, sel string, logger *slog.Logger) bool {
 	rs := resolveSelector(sel, logger)
 
-	var visible bool
-	if err := chromedp.Run(ctx, chromedp.Evaluate(rs.visibilityJS(), &visible)); err != nil {
+	visible, err := chromedp.Run(ctx, chromedp.Evaluate[bool](rs.visibilityJS()))
+	if err != nil {
 		logger.Debug("quickCheck eval error", slog.String("selector", sel), slog.Any("err", err))
 		return false
 	}
