@@ -4,7 +4,7 @@ go 1.26.0
 
 require (
 	fyne.io/fyne/v2 v2.8.5
-	github.com/chromedp/cdproto v0.161.4
+	github.com/chromedp/cdproto v0.161.5
 	github.com/chromedp/chromedp v0.24.8
 	github.com/pquerna/otp v1.5.0
 	github.com/webview/webview v0.0.0-20180509070823-016c6ffd99f3
