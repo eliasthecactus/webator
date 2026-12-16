@@ -1,0 +1,26 @@
+# Opens pull requests with updates once a week. The Test workflow checks them on
+# every platform. Merging stays a manual step.
+version: 2
+updates:
+  - package-ecosystem: gomod
+    directory: /
+    schedule:
+      interval: weekly
+    # Broken or malicious releases are usually withdrawn within a few days.
+    cooldown:
+      default-days: 7
+    groups:
+      # Separate, because new versions often need code changes.
+      chromedp:
+        patterns: ['github.com/chromedp/*']
+      packages:
+        patterns: ['*']
+  - package-ecosystem: github-actions
+    directories: ['/', '/.github/actions/setup']
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      actions:
+        patterns: ['*']

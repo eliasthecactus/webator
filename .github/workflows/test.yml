@@ -1,0 +1,38 @@
+name: Test
+on:
+  pull_request:
+  workflow_call:
+permissions:
+  contents: read
+jobs:
+  test:
+    name: Test (${{ matrix.runner }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            browser: required
+          - runner: macos-latest
+            browser: required
+          - runner: windows-latest
+            browser: required
+          # There is no Chrome for Linux on ARM, browser tests are skipped.
+          - runner: ubuntu-24.04-arm
+            browser: ''
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup
+      - run: go vet ./...
+      - run: go test ./...
+        env:
+          WEBATOR_TEST_REQUIRE_BROWSER: ${{ matrix.browser }}
+  vulnerabilities:
+    name: Known vulnerabilities
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup
+      # Informative only: a new report must not block the release that fixes it.
+      - run: go run golang.org/x/vuln/cmd/govulncheck@latest ./... || echo "::warning::govulncheck reported a problem"
