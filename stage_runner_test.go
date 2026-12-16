@@ -220,7 +220,10 @@ func TestStagesSinglePageAppReusingInputs(t *testing.T) {
 
 func TestStagesSkipOptional(t *testing.T) {
 	site := newLoginSite(t)
-	disclaimer := AuthStage{Name: "Disclaimer", SubmitSelector: "#accept", Optional: true}
+	// Much longer than the login takes, even on a slow machine. Waiting for it
+	// to run out would be unmistakable.
+	const optionalTimeout = 60 * time.Second
+	disclaimer := AuthStage{Name: "Disclaimer", SubmitSelector: "#accept", Optional: true, TimeoutMs: int(optionalTimeout.Milliseconds())}
 	late := AuthStage{Name: "Late", SubmitSelector: "#accept", Optional: true, TimeoutMs: 300}
 	cfg := stageConfig(site.URL+"/ad", disclaimer, form("AD", "#password", "x"), late)
 	ctx, logger := stageBrowser(t, cfg)
@@ -229,7 +232,7 @@ func TestStagesSkipOptional(t *testing.T) {
 	if err := runStages(ctx, cfg, logger, ignoreStatus); err != nil {
 		t.Fatal(err)
 	}
-	if elapsed := time.Since(start); elapsed > 5*time.Second {
+	if elapsed := time.Since(start); elapsed >= optionalTimeout {
 		t.Fatalf("optional stages were waited for too long: %s", elapsed)
 	}
 	checkLog(t, site.log(), "ad:alice:x:1")
